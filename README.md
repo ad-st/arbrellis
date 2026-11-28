@@ -20,11 +20,11 @@
 <p align="center">
   <a href="https://github.com/ad-st/arbrellis/releases/latest"><img alt="Early preview release" src="https://img.shields.io/badge/release-early_preview-6adbb0"></a>
   <a href="./LICENSE"><img alt="Apache 2.0 license" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg"></a>
-  <img alt="Linux" src="https://img.shields.io/badge/platform-Linux-FCC624?logo=linux&logoColor=black">
+  <img alt="Linux and macOS" src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-FCC624?logo=linux&logoColor=black">
 </p>
 
-> **Early preview:** Arbrellis currently supports Linux x86-64. Its interface and storage format may
-> change, so keep backups of important material. macOS is planned.
+> **Early preview:** Arbrellis supports Linux x86-64 packages and running from source on Apple
+> Silicon Macs. Its interface and storage format may change, so keep backups of important material.
 
 ## What is Arbrellis?
 
@@ -46,11 +46,76 @@ make sense to you, open one to revisit its evidence, and rename concepts to merg
 
 ## Install on Linux
 
-Open the [latest release](https://github.com/ad-st/arbrellis/releases/latest) and choose either:
+Arbrellis currently provides x86-64 packages. Choose one of the following methods.
 
-- **AppImage** — download `Arbrellis-*.AppImage`, make it executable, and open it.
-- **Portable archive** — extract `arbrellis-*-linux-x64.tar.gz` and run `arbrellis`. Use this when
-  AppImage/FUSE is unavailable.
+### Debian or Ubuntu
+
+Install the tested `.deb` package and launch Arbrellis from your application menu or terminal:
+
+```sh
+VERSION=0.1.1
+curl -fLO "https://github.com/ad-st/arbrellis/releases/download/v${VERSION}/arbrellis_${VERSION}_amd64.deb"
+sudo apt install "./arbrellis_${VERSION}_amd64.deb"
+arbrellis
+```
+
+### AppImage
+
+The AppImage works across many Linux distributions without installing Arbrellis system-wide:
+
+```sh
+VERSION=0.1.1
+curl -fLO "https://github.com/ad-st/arbrellis/releases/download/v${VERSION}/Arbrellis-${VERSION}.AppImage"
+chmod +x "Arbrellis-${VERSION}.AppImage"
+./Arbrellis-${VERSION}.AppImage
+```
+
+### Portable archive
+
+Use the portable build when AppImage or FUSE is unavailable. It stays inside the extracted folder:
+
+```sh
+VERSION=0.1.1
+curl -fLO "https://github.com/ad-st/arbrellis/releases/download/v${VERSION}/arbrellis-${VERSION}-linux-x64.tar.gz"
+tar -xzf "arbrellis-${VERSION}-linux-x64.tar.gz"
+./Arbrellis-${VERSION}/arbrellis
+```
+
+You can also download these files and `SHA256SUMS` from the
+[latest release](https://github.com/ad-st/arbrellis/releases/latest).
+
+### Run from source on Linux
+
+This is useful for contributors and distributions without a suitable package. It requires Git,
+Python 3.12, and Node.js 22.12 or newer:
+
+```sh
+git clone https://github.com/ad-st/arbrellis.git
+cd arbrellis
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r requirements/runtime.txt
+npm ci
+npm run dev
+```
+
+## Run on macOS from source
+
+Apple Silicon Macs running macOS 14 or newer are supported. Install Git, Python 3.12, and Node.js
+22.12 or newer, then run:
+
+```sh
+git clone https://github.com/ad-st/arbrellis.git
+cd arbrellis
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r requirements/runtime-macos.txt
+npm ci
+npm run dev
+```
+
+Intel Macs are not currently supported because the pinned local-model runtime does not provide a
+compatible Intel macOS wheel. A signed macOS installer is also not available yet.
+
+## Local model setup
 
 On first launch, Arbrellis explains which local models it needs before anything is downloaded. The
 recommended Standard setup uses Qwen and BGE (about 3 GB); later facts reuse that local cache. An

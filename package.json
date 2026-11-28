@@ -11,7 +11,7 @@
   "scripts": {
     "dev": "npm --workspace apps/desktop run dev",
     "test": "python -m unittest discover -s tests -v",
-    "check": "npm run test && python -m py_compile tests/smoke/*.py tests/ui/fixture_server.py && node --check apps/desktop/main.cjs && node --check apps/desktop/scripts/build-server.cjs && node --check apps/desktop/scripts/archive-linux.cjs && node --check apps/desktop/scripts/checksums.cjs",
+    "check": "npm run test && python -m py_compile tests/smoke/*.py tests/ui/fixture_server.py && node --check apps/desktop/main.cjs && node --check apps/desktop/scripts/build-server.cjs && node --check apps/desktop/scripts/archive-linux.cjs && node --check apps/desktop/scripts/checksums.cjs && node --check apps/desktop/scripts/checksums-mac.cjs",
     "test:ui": "playwright test",
     "test:ui:headed": "playwright test --headed",
     "test:ui:update": "playwright test --update-snapshots",

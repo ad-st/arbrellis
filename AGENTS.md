@@ -35,9 +35,12 @@ See `docs/model-selection.md` for the short rationale.
 ## Development
 
 Use Python 3.12 and Node.js 22. Run `npm run check` for source checks and `npm run test:ui` for the
-explicit deterministic UI suite. Linux releases are built and package-tested by
+explicit deterministic UI suite. Apple Silicon macOS uses `requirements/runtime-macos.txt`; Linux
+uses `requirements/runtime.txt`. Linux releases are built and package-tested by
 `.github/workflows/release-linux.yml`; manual runs never publish, while `v*` tags publish only after
-the clean-runner smoke tests pass.
+the clean-runner smoke tests pass. `.github/workflows/build-macos.yml` creates and smoke-tests
+unsigned Apple Silicon artifacts for manual testing; do not publish them before signing and
+notarization are configured.
 
 Never commit model weights, personal databases, caches, build output, or material copied from the
 old prototype directory.

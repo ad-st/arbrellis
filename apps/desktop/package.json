@@ -16,7 +16,7 @@
     "pack": "electron-builder --dir",
     "dist": "electron-builder",
     "dist:linux": "electron-builder --linux AppImage deb --publish never && node scripts/archive-linux.cjs && node scripts/checksums.cjs",
-    "dist:mac": "electron-builder --mac",
+    "dist:mac": "electron-builder --mac dmg zip --arm64 --publish never && node scripts/checksums-mac.cjs",
     "dist:win": "electron-builder --win"
   },
   "devDependencies": {

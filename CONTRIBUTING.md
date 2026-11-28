@@ -9,6 +9,7 @@ By contributing, you agree that your contribution is licensed under Apache-2.0.
 
 - Node.js 22.12 or newer
 - Python 3.12
+- Apple Silicon and macOS 14 or newer when developing on macOS
 - An authenticated Codex CLI only when testing chat
 
 ## Development setup
@@ -21,7 +22,8 @@ npm install
 npm run dev
 ```
 
-On Windows, activate `.venv\Scripts\activate` instead. Set
+On Apple Silicon macOS, install `requirements/runtime-macos.txt` instead of
+`requirements/runtime.txt`. On Windows, activate `.venv\Scripts\activate` instead. Set
 `ARBRELLIS_PYTHON=/absolute/path/to/python` to override interpreter discovery.
 
 The first integration opens the model-setup flow for Qwen3-0.6B and BGE-large-en-v1.5. Model weights
@@ -65,6 +67,22 @@ The [Linux release workflow](./.github/workflows/release-linux.yml) builds on Ub
 checksums on a clean runner, tests the frozen backend, installs the `.deb`, and opens the installed
 application under Xvfb. A manual workflow run builds and tests without publishing. A `v*` tag
 publishes only after the smoke job succeeds.
+
+## macOS packages
+
+On an Apple Silicon Mac:
+
+```sh
+.venv/bin/python -m pip install -r requirements/build-macos.txt
+npm run build:server
+npm run dist:mac
+```
+
+The [macOS build workflow](./.github/workflows/build-macos.yml) performs the same native build on an
+Apple Silicon runner, verifies its checksums, and smoke-tests both the frozen backend and packaged
+desktop application. It currently runs manually and uploads short-lived unsigned DMG and ZIP test
+artifacts. Do not publish them as a release: public macOS distribution requires Developer ID signing
+and Apple notarization.
 
 ## Pull requests
 

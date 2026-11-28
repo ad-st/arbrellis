@@ -1,10 +1,11 @@
-const { app, BrowserWindow, dialog, shell } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, shell } = require('electron');
 const { spawn } = require('node:child_process');
 const crypto = require('node:crypto');
 const http = require('node:http');
 const net = require('node:net');
 const path = require('node:path');
 const fs = require('node:fs');
+const { createUpdateManager } = require('./update-manager.cjs');
 
 const SERVER_HOST = '127.0.0.1';
 const STARTUP_TIMEOUT_MS = 90_000;
@@ -14,6 +15,7 @@ let serverProcess = null;
 let isQuitting = false;
 let serverPort = null;
 let serverOrigin = null;
+let updateManager = null;
 const sessionToken = crypto.randomBytes(32).toString('hex');
 
 function repositoryRoot() {
@@ -22,6 +24,18 @@ function repositoryRoot() {
 
 function existingFile(candidates) {
   return candidates.find(candidate => candidate && fs.existsSync(candidate));
+}
+
+function databaseArguments() {
+  const dataDirectory = app.getPath('userData');
+  fs.mkdirSync(dataDirectory, { recursive: true });
+  const legacyDatabase = path.join(
+    app.getPath('home'), '.local', 'share', 'arbrellis', 'knowledge-captures.sqlite3',
+  );
+  return [
+    '--db', path.join(dataDirectory, 'knowledge-captures.sqlite3'),
+    '--legacy-db', legacyDatabase,
+  ];
 }
 
 function developmentCommand() {
@@ -45,6 +59,7 @@ function developmentCommand() {
       '--host', SERVER_HOST,
       '--port', String(serverPort),
       '--auth-token', sessionToken,
+      ...databaseArguments(),
     ],
     cwd: root,
   };
@@ -63,14 +78,13 @@ function packagedCommand() {
     );
   }
   const dataDirectory = app.getPath('userData');
-  fs.mkdirSync(dataDirectory, { recursive: true });
   return {
     executable,
     args: [
       '--host', SERVER_HOST,
       '--port', String(serverPort),
       '--auth-token', sessionToken,
-      '--db', path.join(dataDirectory, 'knowledge-captures.sqlite3'),
+      ...databaseArguments(),
     ],
     cwd: dataDirectory,
   };
@@ -192,6 +206,7 @@ function createWindow() {
       nodeIntegration: false,
       sandbox: true,
       backgroundThrottling: false,
+      preload: path.join(__dirname, 'preload.cjs'),
     },
   });
 
@@ -255,7 +270,21 @@ if (!hasSingleInstanceLock) {
     mainWindow.focus();
   });
 
-  app.whenReady().then(startApplication);
+  ipcMain.handle('updates:check', (_event, force) => {
+    if (!updateManager) throw new Error('The update manager is not ready.');
+    return updateManager.check({ force: Boolean(force) });
+  });
+  ipcMain.handle('updates:install', async () => {
+    if (!updateManager) throw new Error('The update manager is not ready.');
+    const result = await updateManager.install();
+    setTimeout(() => app.quit(), 250);
+    return result;
+  });
+
+  app.whenReady().then(() => {
+    updateManager = createUpdateManager({ app, repositoryRoot });
+    return startApplication();
+  });
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) startApplication();

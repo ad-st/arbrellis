@@ -23,6 +23,36 @@ test('loads the fixture graph and entity totals', async ({ page }) => {
   await expect(page.locator('[data-entity="chats"] [data-entity-count]')).toHaveText('0');
 });
 
+test('opens workspace data and explains browser update limitations', async ({ page }) => {
+  await openWorkspace(page);
+  await page.locator('#data').click();
+  await expect(page.locator('#data-dialog')).toBeVisible();
+  await expect(page.locator('#data-dialog')).toContainText('Export .arbrellis');
+  await expect(page.locator('#update-status')).toHaveText(
+    'Update checks are available in the desktop application.',
+  );
+});
+
+test('offers restart after a managed source update is discovered', async ({ page }) => {
+  await page.addInitScript(() => {
+    window.arbrellisDesktop = {
+      getUpdateStatus: async () => ({
+        state: 'available', canInstall: true, latestVersion: '0.1.2',
+        releaseUrl: 'https://github.com/ad-st/arbrellis/releases/tag/v0.1.2',
+        message: 'Arbrellis 0.1.2 is ready to install.',
+      }),
+      installUpdate: async () => ({ started: true, version: '0.1.2' }),
+    };
+  });
+  await openWorkspace(page);
+  await page.locator('#data').click();
+  await expect(page.locator('#update-status')).toHaveText('Arbrellis 0.1.2 is ready to install.');
+  await expect(page.locator('#update-install')).toBeVisible();
+  await expect(page.locator('#data')).toHaveAttribute('data-update-available', 'true');
+  await page.locator('#update-install').click();
+  await expect(page.locator('#update-status')).toHaveText('Arbrellis 0.1.2 is ready. Restarting…');
+});
+
 test('opens, resizes, and closes the facts drawer', async ({ page }) => {
   await openWorkspace(page);
   const facts = page.locator('[data-entity="facts"]');

@@ -24,7 +24,7 @@
 </p>
 
 > **Early preview:** Arbrellis supports Linux x86-64 packages and running from source on Apple
-> Silicon Macs. Its interface and storage format may change, so keep backups of important material.
+> Silicon Macs. Its interface may change; use the built-in portable export for important material.
 
 ## What is Arbrellis?
 
@@ -101,19 +101,27 @@ npm run dev
 ## Run on macOS from source
 
 Apple Silicon Macs running macOS 14 or newer are supported. Install Git, Python 3.12, and Node.js
-22.12 or newer, then run:
+22.12 or newer, then create a managed source installation:
 
 ```sh
 git clone https://github.com/ad-st/arbrellis.git
 cd arbrellis
-python3.12 -m venv .venv
-.venv/bin/python -m pip install -r requirements/runtime-macos.txt
-npm ci
-npm run dev
+npm run install:source:mac
+open "$HOME/Applications/Arbrellis Source.app"
 ```
+
+The installer prepares an isolated released version and its dependencies under
+`~/Library/Application Support/Arbrellis/source/`. Arbrellis checks GitHub Releases once per day.
+When an update is available, open **Data**, choose **Update and restart**, and continue working while
+the new version is prepared beside the running one. The switch happens only after its checks pass.
+The previous version is retained for rollback.
 
 Intel Macs are not currently supported because the pinned local-model runtime does not provide a
 compatible Intel macOS wheel. A signed macOS installer is also not available yet.
+
+Ordinary development clones are never modified automatically. Development setup remains in
+[CONTRIBUTING.md](./CONTRIBUTING.md). See [Managed source updates](./docs/source-updates.md) for
+storage, rollback, and troubleshooting details.
 
 ## Local model setup
 
@@ -121,6 +129,21 @@ On first launch, Arbrellis explains which local models it needs before anything 
 recommended Standard setup uses Qwen and BGE (about 3 GB); later facts reuse that local cache. An
 optional Enhanced setup adds T5Gemma captions and guides you through its separate Hugging Face
 access requirement. You can cancel setup and browse first; integrating a fact will reopen it.
+
+## Keep and move your data
+
+Open **Data** from the lower-left graph controls to:
+
+- export a portable `.arbrellis` archive for upgrades or another computer;
+- merge an archive into the current workspace, or replace the workspace from one;
+- download an exact SQLite recovery snapshot.
+
+Portable archives preserve documents, source passages, manually entered facts, annotations, chats,
+labels, embeddings, and graph positions. Downloaded model weights and rebuildable similarity caches
+are deliberately excluded. Arbrellis also creates a dated database backup automatically before a
+schema upgrade, and an older app will refuse to open data written by a newer schema.
+
+See [Data format and recovery](./docs/data-format.md) for archive contents and recovery details.
 
 ## See how your ideas connect
 

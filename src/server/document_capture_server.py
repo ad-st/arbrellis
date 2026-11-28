@@ -13,6 +13,7 @@ import sqlite3
 import sys
 import threading
 import uuid
+from datetime import UTC, datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -27,6 +28,14 @@ from local_knowledge_models import (
     KnowledgeAnalysis,
     LocalKnowledgeModels,
     ProgressCallback,
+)
+from workspace_persistence import (
+    CURRENT_SCHEMA_VERSION,
+    backup_database_bytes,
+    create_portable_archive,
+    import_portable_archive,
+    migrate_database_location,
+    prepare_database_upgrade,
 )
 
 
@@ -59,6 +68,7 @@ Database transaction isolation is a separate concern. Serializable isolation pre
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS documents (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid TEXT,
     name TEXT NOT NULL,
     content TEXT NOT NULL,
     recovered INTEGER NOT NULL DEFAULT 0,
@@ -75,6 +85,7 @@ CREATE TABLE IF NOT EXISTS app_settings (
 
 CREATE TABLE IF NOT EXISTS document_annotations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid TEXT,
     document_id INTEGER NOT NULL,
     document_start INTEGER NOT NULL,
     document_end INTEGER NOT NULL,
@@ -115,6 +126,7 @@ ON chat_messages (chat_id, ordinal);
 
 CREATE TABLE IF NOT EXISTS chat_message_references (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid TEXT,
     chat_message_id TEXT NOT NULL,
     document_id INTEGER NOT NULL,
     document_start INTEGER NOT NULL,
@@ -141,6 +153,7 @@ CREATE TABLE IF NOT EXISTS document_edit_events (
 
 CREATE TABLE IF NOT EXISTS chat_annotations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid TEXT,
     chat_message_id TEXT NOT NULL,
     message_start INTEGER NOT NULL,
     message_end INTEGER NOT NULL,
@@ -156,6 +169,7 @@ ON chat_annotations (chat_message_id, message_start, message_end, id);
 
 CREATE TABLE IF NOT EXISTS citations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid TEXT,
     source TEXT NOT NULL,
     highlight TEXT NOT NULL,
     context TEXT NOT NULL,
@@ -170,6 +184,12 @@ CREATE TABLE IF NOT EXISTS citations (
     analysis_state TEXT NOT NULL DEFAULT 'ready',
     label_locked INTEGER NOT NULL DEFAULT 0,
     source_segments TEXT,
+    document_id INTEGER,
+    document_start INTEGER,
+    document_end INTEGER,
+    chat_message_id TEXT,
+    chat_start INTEGER,
+    chat_end INTEGER,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -322,15 +342,83 @@ def connect(db_path: Path) -> sqlite3.Connection:
     return connection
 
 
-def initialize_database(db_path: Path) -> None:
+def _ensure_uid_column(connection: sqlite3.Connection, table: str) -> None:
+    columns = {str(row["name"]) for row in connection.execute(f"PRAGMA table_info({table})")}
+    if "uid" not in columns:
+        connection.execute(f"ALTER TABLE {table} ADD COLUMN uid TEXT")
+    rows = connection.execute(f"SELECT id FROM {table} WHERE uid IS NULL OR uid = ''").fetchall()
+    for row in rows:
+        connection.execute(
+            f"UPDATE {table} SET uid = ? WHERE id = ?", (str(uuid.uuid4()), int(row["id"]))
+        )
+    connection.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS {table}_uid_unique ON {table}(uid)")
+    connection.execute(
+        f"""CREATE TRIGGER IF NOT EXISTS {table}_assign_uid
+        AFTER INSERT ON {table}
+        WHEN NEW.uid IS NULL OR NEW.uid = ''
+        BEGIN
+            UPDATE {table}
+            SET uid = lower(hex(randomblob(4))) || '-' || lower(hex(randomblob(2))) || '-' ||
+                      lower(hex(randomblob(2))) || '-' || lower(hex(randomblob(2))) || '-' ||
+                      lower(hex(randomblob(6)))
+            WHERE id = NEW.id;
+        END"""
+    )
+
+
+def _execute_schema(connection: sqlite3.Connection) -> None:
+    """Execute the schema without sqlite3.executescript's implicit commit."""
+    statement = ""
+    for line in SCHEMA.splitlines(keepends=True):
+        statement += line
+        if sqlite3.complete_statement(statement):
+            sql = statement.strip()
+            if sql:
+                connection.execute(sql)
+            statement = ""
+    if statement.strip():
+        raise RuntimeError("Incomplete database schema statement.")
+
+
+def _prepare_legacy_schema_dependencies(connection: sqlite3.Connection) -> None:
+    """Add columns referenced by schema indexes/triggers before creating them.
+
+    SQLite's ``CREATE TABLE IF NOT EXISTS`` does not update an existing table.
+    Consequently, indexes and triggers later in ``SCHEMA`` cannot refer to a
+    column introduced by that same schema string until the legacy table has
+    first been extended explicitly.
+    """
+    citation_table = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'citations'"
+    ).fetchone()
+    if not citation_table:
+        return
+    columns = {
+        str(row["name"])
+        for row in connection.execute("PRAGMA table_info(citations)")
+    }
+    if "integration_state" not in columns:
+        connection.execute(
+            "ALTER TABLE citations ADD COLUMN integration_state TEXT NOT NULL DEFAULT 'integrated'"
+        )
+    if "analysis_state" not in columns:
+        connection.execute(
+            "ALTER TABLE citations ADD COLUMN analysis_state TEXT NOT NULL DEFAULT 'ready'"
+        )
+
+
+def initialize_database(db_path: Path) -> Path | None:
     db_path.parent.mkdir(parents=True, exist_ok=True)
+    backup_path = prepare_database_upgrade(db_path, CURRENT_SCHEMA_VERSION)
     with connect(db_path) as connection:
         # WAL lets graph/fact reads continue while a background integration writes.
         # journal_mode persists in the database; the remaining connection settings
         # are deliberately applied by connect() to every worker connection.
         connection.execute("PRAGMA journal_mode = WAL")
         connection.execute("PRAGMA wal_autocheckpoint = 1000")
-        connection.executescript(SCHEMA)
+        connection.execute("BEGIN IMMEDIATE")
+        _prepare_legacy_schema_dependencies(connection)
+        _execute_schema(connection)
         document_columns = {
             str(row["name"])
             for row in connection.execute("PRAGMA table_info(documents)")
@@ -403,6 +491,26 @@ def initialize_database(db_path: Path) -> None:
         )
         _migrate_legacy_documents(connection)
         _repair_recovered_documents(connection)
+        for table in (
+            "documents",
+            "document_annotations",
+            "chat_message_references",
+            "chat_annotations",
+            "citations",
+        ):
+            _ensure_uid_column(connection, table)
+        connection.execute(
+            "INSERT OR IGNORE INTO app_settings(key, value) VALUES ('workspace_id', ?)",
+            (str(uuid.uuid4()),),
+        )
+        connection.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION}")
+        foreign_key_errors = connection.execute("PRAGMA foreign_key_check").fetchall()
+        if foreign_key_errors:
+            raise RuntimeError("Database migration produced foreign-key errors.")
+        integrity = str(connection.execute("PRAGMA integrity_check").fetchone()[0])
+        if integrity != "ok":
+            raise RuntimeError(f"Database integrity check failed: {integrity}")
+    return backup_path
 
 
 def _migrate_legacy_documents(connection: sqlite3.Connection) -> None:
@@ -2913,6 +3021,16 @@ def make_handler(
             self.end_headers()
             self.wfile.write(body)
 
+        def send_download(self, body: bytes, content_type: str, filename: str) -> None:
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.add_security_headers()
+            self.end_headers()
+            self.wfile.write(body)
+
         def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
             parsed = urlparse(self.path)
             path = parsed.path
@@ -2963,6 +3081,28 @@ def make_handler(
                 self.wfile.write(body)
             elif path == "/api/agent-plugins":
                 self.send_json({"plugins": application.list_agent_plugins()})
+            elif path == "/api/workspace/export":
+                try:
+                    stamp = datetime.now(UTC).strftime("%Y-%m-%d")
+                    self.send_download(
+                        create_portable_archive(application.store.db_path),
+                        "application/vnd.arbrellis.workspace+zip",
+                        f"arbrellis-workspace-{stamp}.arbrellis",
+                    )
+                except Exception as error:
+                    print(f"Workspace export failed: {error!r}", flush=True)
+                    self.send_json({"error": "Could not export workspace."}, HTTPStatus.INTERNAL_SERVER_ERROR)
+            elif path == "/api/workspace/backup":
+                try:
+                    stamp = datetime.now(UTC).strftime("%Y-%m-%d")
+                    self.send_download(
+                        backup_database_bytes(application.store.db_path),
+                        "application/vnd.sqlite3",
+                        f"arbrellis-backup-{stamp}.sqlite3",
+                    )
+                except Exception as error:
+                    print(f"Workspace backup failed: {error!r}", flush=True)
+                    self.send_json({"error": "Could not back up workspace."}, HTTPStatus.INTERNAL_SERVER_ERROR)
             elif path == "/api/chats":
                 self.send_json(
                     {
@@ -3119,7 +3259,24 @@ def make_handler(
         def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
             if not self.require_authorization():
                 return
-            path = urlparse(self.path).path
+            parsed = urlparse(self.path)
+            path = parsed.path
+            if path == "/api/workspace/import":
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if length <= 0 or length > 250 * 1024 * 1024:
+                        raise ValueError("Archive is empty or too large.")
+                    mode = parse_qs(parsed.query).get("mode", ["merge"])[0]
+                    result = import_portable_archive(
+                        application.store.db_path, self.rfile.read(length), mode
+                    )
+                    self.send_json(result)
+                except ValueError as error:
+                    self.send_json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
+                except Exception as error:
+                    print(f"Workspace import failed: {error!r}", flush=True)
+                    self.send_json({"error": "Could not import workspace."}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
             if path == "/api/performance-samples":
                 try:
                     length = int(self.headers.get("Content-Length", "0"))
@@ -3458,6 +3615,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--db", type=Path, default=DEFAULT_DB)
     parser.add_argument(
+        "--legacy-db",
+        type=Path,
+        help="Copy this older database once when --db does not exist.",
+    )
+    parser.add_argument(
         "--auth-token",
         help="Require this bearer/session token (used by the desktop shell).",
     )
@@ -3466,7 +3628,9 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    initialize_database(args.db)
+    if args.legacy_db:
+        migrate_database_location(args.legacy_db, args.db)
+    backup_path = initialize_database(args.db)
     application = CaptureApplication(args.db)
     server = ThreadingHTTPServer(
         (args.host, args.port), make_handler(application, args.auth_token)
@@ -3474,6 +3638,8 @@ def main() -> None:
     print(f"Arbrellis: http://{args.host}:{args.port}", flush=True)
     print(f"Document capture: http://{args.host}:{args.port}/capture", flush=True)
     print(f"Knowledge database: {args.db}", flush=True)
+    if backup_path:
+        print(f"Pre-upgrade backup: {backup_path}", flush=True)
     print("Press Ctrl+C to stop.", flush=True)
     try:
         server.serve_forever()

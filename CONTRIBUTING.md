@@ -39,6 +39,17 @@ Run the source checks before submitting a change:
 npm run check
 ```
 
+To exercise the upgrade path on its own:
+
+```sh
+npm run test:upgrade
+```
+
+This end-to-end test creates a disposable legacy database and two fake managed-source versions,
+switches to the new version, starts the real server, and verifies migrated data through both the
+HTTP API and a portable export. It also verifies that the untouched pre-upgrade backup remains
+usable. It downloads no models and never opens personal Arbrellis data.
+
 For interface changes, install Playwright's browser once and run the deterministic UI suite:
 
 ```sh
@@ -65,8 +76,9 @@ frozen runtimes are release artifacts and must not be committed.
 
 The [Linux release workflow](./.github/workflows/release-linux.yml) builds on Ubuntu, verifies
 checksums on a clean runner, tests the frozen backend, installs the `.deb`, and opens the installed
-application under Xvfb. A manual workflow run builds and tests without publishing. A `v*` tag
-publishes only after the smoke job succeeds.
+application under Xvfb. For a `v*` tag it also creates a managed source installation on a macOS
+runner and launches that installation before publishing. A manual workflow run builds and tests
+without publishing. A tag publishes only after both platform smoke paths succeed.
 
 ## macOS packages
 
@@ -83,6 +95,12 @@ Apple Silicon runner, verifies its checksums, and smoke-tests both the frozen ba
 desktop application. It currently runs manually and uploads short-lived unsigned DMG and ZIP test
 artifacts. Do not publish them as a release: public macOS distribution requires Developer ID signing
 and Apple notarization.
+
+The public source-install path is intentionally separate from a development checkout. Test its pure
+version and symlink helpers through `npm run check`; run `npm run install:source:mac` only on an
+Apple Silicon Mac and preferably with `ARBRELLIS_SOURCE_ROOT` pointing at a disposable directory.
+The updater accepts only stable GitHub Release tags and must keep the currently running version
+untouched until the new version has passed its checks.
 
 ## Pull requests
 

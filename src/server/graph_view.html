@@ -898,6 +898,10 @@
     .fact-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
     button.primary { color: #092018; border-color: #7ee2b8; background: #7ee2b8; font-weight: 650; }
     button.primary:hover { background: #9becce; }
+    #data[data-update-available="true"]::after {
+      content: ''; display: inline-block; width: 7px; height: 7px; margin-left: 6px;
+      border-radius: 50%; background: #7ee2b8; box-shadow: 0 0 8px rgba(126, 226, 184, .85);
+    }
     button:disabled { opacity: .5; cursor: wait; }
     .model-setup-dialog { width: min(680px, calc(100vw - 32px)); }
     .model-setup-options { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 14px 0; }
@@ -964,6 +968,7 @@
     <button id="undo" type="button" disabled title="Undo graph integration (Ctrl+Z)">Undo</button>
     <button id="redo" type="button" disabled title="Redo graph integration (Ctrl+Shift+Z)">Redo</button>
     <button id="reset" type="button">Reset view</button>
+    <button id="data" type="button" title="Export, import, or back up this workspace">Data</button>
   </div>
   <div class="model-dock" aria-label="Local model queues">
     <button class="model-box" type="button" data-model="t5gemma" aria-expanded="false" aria-controls="queue-panel">
@@ -1014,6 +1019,37 @@
     <div id="entity-content" class="entity-content"></div>
   </aside>
   <input id="document-file" type="file" accept=".txt,.md,.markdown,.html,.htm,text/plain,text/markdown,text/html" hidden>
+  <input id="workspace-file" type="file" accept=".arbrellis,application/zip" hidden>
+  <dialog id="data-dialog" class="fact-dialog">
+    <form class="fact-form" method="dialog">
+      <h2>Workspace data</h2>
+      <p>Portable archives contain your documents, facts, annotations, chats, labels, and graph positions. Model downloads and rebuildable similarity caches are excluded.</p>
+      <div class="model-setup-details">
+        <strong>Move or restore knowledge</strong>
+        <div class="fact-actions" style="justify-content:flex-start; flex-wrap:wrap">
+          <button id="workspace-export" class="primary" type="button">Export .arbrellis</button>
+          <button id="workspace-import" type="button">Import and merge</button>
+          <button id="workspace-replace" type="button">Replace from archive</button>
+        </div>
+      </div>
+      <div class="model-setup-details" style="margin-top:10px">
+        <strong>Software updates</strong>
+        <p id="update-status" style="margin-bottom:8px">Checking this installation…</p>
+        <div class="fact-actions" style="justify-content:flex-start; flex-wrap:wrap">
+          <button id="update-check" type="button">Check for updates</button>
+          <button id="update-install" class="primary" type="button" hidden>Update and restart</button>
+          <a id="update-release" href="https://github.com/ad-st/arbrellis/releases/latest" target="_blank" rel="noreferrer" hidden>View release</a>
+        </div>
+      </div>
+      <div class="model-setup-details" style="margin-top:10px">
+        <strong>Technical recovery copy</strong>
+        <p style="margin-bottom:8px">A SQLite snapshot is useful for exact recovery, but the portable archive is the upgrade-safe format.</p>
+        <button id="workspace-backup" type="button">Download database backup</button>
+      </div>
+      <div id="workspace-status" class="fact-status" role="status" aria-live="polite"></div>
+      <div class="fact-actions"><button id="workspace-close" type="button">Close</button></div>
+    </form>
+  </dialog>
   <dialog id="fact-dialog" class="fact-dialog">
     <form id="fact-form" class="fact-form">
       <h2>Add simple fact</h2>
@@ -1112,6 +1148,14 @@
     const entityButtons = [...document.querySelectorAll('.entity-box')];
     const entityAction = document.querySelector('#drawer-add-fact');
     const documentFile = document.querySelector('#document-file');
+    const workspaceFile = document.querySelector('#workspace-file');
+    const dataDialog = document.querySelector('#data-dialog');
+    const workspaceStatus = document.querySelector('#workspace-status');
+    const dataButton = document.querySelector('#data');
+    const updateStatus = document.querySelector('#update-status');
+    const updateCheck = document.querySelector('#update-check');
+    const updateInstall = document.querySelector('#update-install');
+    const updateRelease = document.querySelector('#update-release');
     const factDialog = document.querySelector('#fact-dialog');
     const factForm = document.querySelector('#fact-form');
     const factText = document.querySelector('#fact-text');
@@ -1138,6 +1182,7 @@
     const annotationStatus = document.querySelector('#annotation-status');
     const undoButton = document.querySelector('#undo');
     const redoButton = document.querySelector('#redo');
+    let workspaceImportMode = 'merge';
     const NS = 'http://www.w3.org/2000/svg';
     let graph, width, height, nodeById = new Map(), transform = { x: 0, y: 0, k: 1 };
     let selectedId = null, animationFrame = null, viewAnimationFrame = null;
@@ -4878,7 +4923,111 @@
       transform.y = event.clientY - (event.clientY - transform.y) * next / previous;
       transform.k = next; applyTransform();
     }, { passive: false });
+    async function downloadWorkspace(url, fallbackName) {
+      workspaceStatus.classList.remove('error-text');
+      workspaceStatus.textContent = 'Preparing download…';
+      try {
+        const response = await fetch(url);
+        if (!response.ok) {
+          const payload = await response.json().catch(() => ({}));
+          throw new Error(payload.error || `HTTP ${response.status}`);
+        }
+        const disposition = response.headers.get('Content-Disposition') || '';
+        const filename = disposition.match(/filename="([^"]+)"/)?.[1] || fallbackName;
+        const objectUrl = URL.createObjectURL(await response.blob());
+        const anchor = document.createElement('a');
+        anchor.href = objectUrl; anchor.download = filename;
+        document.body.append(anchor); anchor.click(); anchor.remove();
+        setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+        workspaceStatus.textContent = `Downloaded ${filename}`;
+      } catch (error) {
+        workspaceStatus.classList.add('error-text');
+        workspaceStatus.textContent = error.message;
+      }
+    }
+
+    async function refreshUpdateStatus(force = false) {
+      const updater = window.arbrellisDesktop;
+      if (!updater?.getUpdateStatus) {
+        updateStatus.textContent = 'Update checks are available in the desktop application.';
+        updateCheck.disabled = true;
+        return;
+      }
+      updateCheck.disabled = true;
+      updateStatus.textContent = force ? 'Checking GitHub Releases…' : 'Checking for updates…';
+      try {
+        const status = await updater.getUpdateStatus(force);
+        updateStatus.textContent = status.message;
+        updateInstall.hidden = !status.canInstall;
+        updateRelease.hidden = status.state !== 'available';
+        if (status.releaseUrl) updateRelease.href = status.releaseUrl;
+        dataButton.dataset.updateAvailable = String(status.state === 'available');
+      } catch (error) {
+        updateStatus.textContent = `Update check failed: ${error.message}`;
+        updateInstall.hidden = true;
+      } finally {
+        updateCheck.disabled = false;
+      }
+    }
+
+    async function installAvailableUpdate() {
+      updateCheck.disabled = true;
+      updateInstall.disabled = true;
+      updateStatus.textContent = 'Preparing the new version beside the current one. You can keep working…';
+      try {
+        const result = await window.arbrellisDesktop.installUpdate();
+        updateStatus.textContent = `Arbrellis ${result.version} is ready. Restarting…`;
+      } catch (error) {
+        updateStatus.textContent = `Update failed: ${error.message}`;
+        updateCheck.disabled = false;
+        updateInstall.disabled = false;
+      }
+    }
+
+    async function importWorkspace(file) {
+      workspaceStatus.classList.remove('error-text');
+      workspaceStatus.textContent = workspaceImportMode === 'replace' ? 'Replacing workspace…' : 'Merging workspace…';
+      try {
+        const response = await fetch(`/api/workspace/import?mode=${workspaceImportMode}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/vnd.arbrellis.workspace+zip' },
+          body: await file.arrayBuffer(),
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
+        workspaceStatus.textContent = 'Import complete. Reloading workspace…';
+        setTimeout(() => location.reload(), 350);
+      } catch (error) {
+        workspaceStatus.classList.add('error-text');
+        workspaceStatus.textContent = error.message;
+      } finally {
+        workspaceFile.value = '';
+      }
+    }
+
     document.querySelector('#reset').addEventListener('click', resetView);
+    dataButton.addEventListener('click', () => {
+      workspaceStatus.textContent = '';
+      if (!dataDialog.open) dataDialog.showModal();
+      refreshUpdateStatus(false);
+    });
+    document.querySelector('#workspace-close').addEventListener('click', () => dataDialog.close());
+    document.querySelector('#workspace-export').addEventListener('click', () => downloadWorkspace('/api/workspace/export', 'arbrellis-workspace.arbrellis'));
+    document.querySelector('#workspace-backup').addEventListener('click', () => downloadWorkspace('/api/workspace/backup', 'arbrellis-backup.sqlite3'));
+    updateCheck.addEventListener('click', () => refreshUpdateStatus(true));
+    updateInstall.addEventListener('click', installAvailableUpdate);
+    document.querySelector('#workspace-import').addEventListener('click', () => {
+      workspaceImportMode = 'merge'; workspaceFile.click();
+    });
+    document.querySelector('#workspace-replace').addEventListener('click', () => {
+      if (!confirm('Replace this workspace with the archive? A database backup is recommended first.')) return;
+      workspaceImportMode = 'replace'; workspaceFile.click();
+    });
+    workspaceFile.addEventListener('change', () => {
+      const file = workspaceFile.files?.[0];
+      if (file) importWorkspace(file);
+    });
+    dataDialog.addEventListener('cancel', event => { event.preventDefault(); dataDialog.close(); });
     undoButton.addEventListener('click', () => moveGraphHistory('undo'));
     redoButton.addEventListener('click', () => moveGraphHistory('redo'));
     entityAction.addEventListener('click', () => {
@@ -4914,6 +5063,12 @@
       if (event.propertyName === 'width') scheduleDocumentLinks();
     });
     document.addEventListener('contextmenu', event => {
+      if (dataDialog.open) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        dataDialog.close();
+        return;
+      }
       if (modelSetupDialog.open) {
         event.preventDefault();
         event.stopImmediatePropagation();
@@ -5036,7 +5191,10 @@
       }
       if (event.key !== 'Escape') return;
       cancelGrowthAnimation();
-      if (modelSetupDialog.open) {
+      if (dataDialog.open) {
+        event.preventDefault();
+        dataDialog.close();
+      } else if (modelSetupDialog.open) {
         event.preventDefault();
         closeModelSetup();
       } else if (factDialog.open) {
@@ -5133,6 +5291,7 @@
       const initialLoads = [loadFacts(), loadDocuments(), loadAgentPlugins(), loadChats()];
       Promise.all(initialLoads).then(async () => {
         window.__ARBRELLIS_READY__ = true;
+        refreshUpdateStatus(false);
         await ensureModelsReady(async () => {});
         await runPerformanceAutoplay();
       })

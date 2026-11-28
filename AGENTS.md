@@ -44,3 +44,19 @@ notarization are configured.
 
 Never commit model weights, personal databases, caches, build output, or material copied from the
 old prototype directory.
+
+## Persistence compatibility
+
+Treat stored knowledge as user data, not an implementation detail. Any SQLite schema change must
+increment `CURRENT_SCHEMA_VERSION`, remain readable through an ordered migration, and preserve the
+pre-upgrade backup and newer-schema refusal behavior. Add a migration/round-trip test for every
+change. Keep portable `.arbrellis` archives backward-compatible by versioning the archive format;
+do not put model weights or rebuildable similarity edges into an archive.
+
+## Source update safety
+
+Never auto-update an ordinary development clone. The macOS managed-source updater must prepare a
+release-tagged version side-by-side, validate it before changing `current`, and retain the previous
+prepared version. Do not weaken the official-origin, stable-tag, path-containment, or atomic-symlink
+checks. Packaged macOS auto-update remains disabled until releases are consistently signed and
+notarized.

@@ -29,7 +29,9 @@
     "asar": true,
     "files": [
       "main.cjs",
-      "loading.html"
+      "loading.html",
+      "preload.cjs",
+      "update-manager.cjs"
     ],
     "extraResources": [
       {

@@ -108,7 +108,9 @@ def request_json(url: str) -> dict:
 
 
 def wait_for_health(origin: str, process: subprocess.Popen[str]) -> None:
-    deadline = time.monotonic() + 30
+    # A clean Apple Silicon runner can spend over 30 seconds importing the
+    # native ML stack before the HTTP server starts accepting connections.
+    deadline = time.monotonic() + 120
     while time.monotonic() < deadline:
         if process.poll() is not None:
             output = process.stdout.read() if process.stdout else ""

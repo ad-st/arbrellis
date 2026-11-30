@@ -53,7 +53,7 @@ Arbrellis currently provides x86-64 packages. Choose one of the following method
 Install the tested `.deb` package and launch Arbrellis from your application menu or terminal:
 
 ```sh
-VERSION=0.2.1
+VERSION=0.2.2
 curl -fLO "https://github.com/ad-st/arbrellis/releases/download/v${VERSION}/arbrellis_${VERSION}_amd64.deb"
 sudo apt install "./arbrellis_${VERSION}_amd64.deb"
 arbrellis
@@ -64,7 +64,7 @@ arbrellis
 The AppImage works across many Linux distributions without installing Arbrellis system-wide:
 
 ```sh
-VERSION=0.2.1
+VERSION=0.2.2
 curl -fLO "https://github.com/ad-st/arbrellis/releases/download/v${VERSION}/Arbrellis-${VERSION}.AppImage"
 chmod +x "Arbrellis-${VERSION}.AppImage"
 ./Arbrellis-${VERSION}.AppImage
@@ -75,7 +75,7 @@ chmod +x "Arbrellis-${VERSION}.AppImage"
 Use the portable build when AppImage or FUSE is unavailable. It stays inside the extracted folder:
 
 ```sh
-VERSION=0.2.1
+VERSION=0.2.2
 curl -fLO "https://github.com/ad-st/arbrellis/releases/download/v${VERSION}/arbrellis-${VERSION}-linux-x64.tar.gz"
 tar -xzf "arbrellis-${VERSION}-linux-x64.tar.gz"
 ./Arbrellis-${VERSION}/arbrellis

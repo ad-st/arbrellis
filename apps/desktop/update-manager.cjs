@@ -4,6 +4,7 @@ const https = require('node:https');
 const path = require('node:path');
 
 const RELEASE_API = 'https://api.github.com/repos/ad-st/arbrellis/releases/latest';
+const RELEASE_PAGE = 'https://github.com/ad-st/arbrellis/releases/latest';
 const CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
 function parseVersion(value) {
@@ -53,6 +54,64 @@ function requestJson(url) {
     request.on('timeout', () => request.destroy(new Error('Update check timed out.')));
     request.on('error', reject);
   });
+}
+
+function requestRedirectLocation(url) {
+  return new Promise((resolve, reject) => {
+    const request = https.get(url, {
+      headers: { 'User-Agent': 'Arbrellis-Update-Checker' },
+      timeout: 12_000,
+    }, response => {
+      response.resume();
+      if (![301, 302, 303, 307, 308].includes(response.statusCode)) {
+        reject(new Error(`GitHub release page returned HTTP ${response.statusCode}.`));
+        return;
+      }
+      const location = response.headers.location;
+      if (!location) {
+        reject(new Error('GitHub release page returned no redirect.'));
+        return;
+      }
+      resolve(location);
+    });
+    request.on('timeout', () => request.destroy(new Error('Release-page check timed out.')));
+    request.on('error', reject);
+  });
+}
+
+function releaseFromLatestRedirect(location) {
+  const target = new URL(location, RELEASE_PAGE);
+  if (target.origin !== 'https://github.com') {
+    throw new Error('GitHub returned an unexpected release redirect.');
+  }
+  const match = target.pathname.match(/^\/ad-st\/arbrellis\/releases\/tag\/([^/]+)\/?$/);
+  if (!match) throw new Error('GitHub returned an invalid release redirect.');
+  const tag = decodeURIComponent(match[1]);
+  if (!parseVersion(tag)) throw new Error('GitHub returned an invalid release tag.');
+  return {
+    tag_name: tag,
+    html_url: target.toString(),
+    name: tag,
+    draft: false,
+    prerelease: false,
+  };
+}
+
+async function requestLatestRelease({
+  requestApi = requestJson,
+  requestRedirect = requestRedirectLocation,
+} = {}) {
+  try {
+    return await requestApi(RELEASE_API);
+  } catch (apiError) {
+    try {
+      return releaseFromLatestRedirect(await requestRedirect(RELEASE_PAGE));
+    } catch (pageError) {
+      const apiMessage = apiError instanceof Error ? apiError.message : String(apiError);
+      const pageMessage = pageError instanceof Error ? pageError.message : String(pageError);
+      throw new Error(`${apiMessage} Release-page fallback failed: ${pageMessage}`);
+    }
+  }
 }
 
 function readJson(file) {
@@ -108,7 +167,7 @@ function createUpdateManager({ app, repositoryRoot }) {
       return lastStatus;
     }
     try {
-      lastStatus = normalizeRelease(await requestJson(RELEASE_API));
+      lastStatus = normalizeRelease(await requestLatestRelease());
       writeJsonAtomic(stateFile, lastStatus);
       return lastStatus;
     } catch (error) {
@@ -177,4 +236,6 @@ module.exports = {
   compareVersions,
   createUpdateManager,
   parseVersion,
+  releaseFromLatestRedirect,
+  requestLatestRelease,
 };

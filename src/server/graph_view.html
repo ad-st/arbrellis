@@ -2384,7 +2384,8 @@
         });
         const result = await response.json();
         if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
-        result.forEach(fact => factDetails.set(Number(fact.id), fact));
+        if (!Array.isArray(result.citations)) throw new Error('The server returned an invalid rename result.');
+        result.citations.forEach(fact => factDetails.set(Number(fact.id), fact));
         closeLabelDialog();
         cancelGrowthAnimation();
         await refreshGraphFromServer({ preserveConceptFactIds, preserveConceptReturnTransform });

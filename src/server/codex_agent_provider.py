@@ -71,20 +71,46 @@ class CodexAgentProvider(AgentPlugin):
             except RuntimeError:
                 pass
 
+        model_params: dict[str, str] = {}
         self._write(
             writer,
             {
                 "id": 3,
+                "method": "config/read",
+                "params": {"cwd": str(self.workspace), "includeLayers": False},
+            },
+        )
+        try:
+            config_result = self._read_response(reader, 3)
+            config = config_result.get("config")
+            if isinstance(config, dict):
+                model = config.get("model")
+                model_provider = config.get("model_provider")
+                if isinstance(model, str) and model.strip():
+                    model_params["model"] = model.strip()
+                if isinstance(model_provider, str) and model_provider.strip():
+                    model_params["modelProvider"] = model_provider.strip()
+        except RuntimeError:
+            # Older Codex versions may not expose config/read. Preserve the previous
+            # behavior for those installations; current versions receive the effective
+            # model explicitly as required by the app-server integration contract.
+            pass
+
+        self._write(
+            writer,
+            {
+                "id": 4,
                 "method": "thread/start",
                 "params": {
                     "cwd": str(self.workspace),
                     "approvalPolicy": "never",
                     "sandbox": "read-only",
                     "developerInstructions": request.system_instructions,
+                    **model_params,
                 },
             },
         )
-        result = self._read_response(reader, 3)
+        result = self._read_response(reader, 4)
         thread = result.get("thread")
         if not isinstance(thread, dict) or not thread.get("id"):
             raise RuntimeError("Codex did not return a conversation ID.")
@@ -143,7 +169,7 @@ class CodexAgentProvider(AgentPlugin):
             self._write(
                 writer,
                 {
-                    "id": 4,
+                    "id": 5,
                     "method": "turn/start",
                     "params": {
                         "threadId": thread_id,
@@ -153,7 +179,7 @@ class CodexAgentProvider(AgentPlugin):
                     },
                 },
             )
-            self._read_response(reader, 4)
+            self._read_response(reader, 5)
 
             answer: list[str] = []
             while line := reader.readline():

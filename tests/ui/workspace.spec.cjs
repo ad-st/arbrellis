@@ -113,6 +113,27 @@ test('opens a single-fact graph node in the fact editor', async ({ page }) => {
   await expect(page.locator('.fact-editor')).toHaveValue(/preserve information/);
 });
 
+test('renames a fact label using the structured server response', async ({ page }) => {
+  await page.route('**/api/citations/labels', async route => {
+    const request = route.request();
+    expect(request.method()).toBe('PATCH');
+    const payload = request.postDataJSON();
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        citations: payload.citation_ids.map(id => ({ id, label: payload.label, label_locked: true })),
+      }),
+    });
+  });
+  await openWorkspace(page);
+  await page.locator('#nodes .node').filter({ hasText: 'residual streams' }).dblclick();
+  await expect(page.locator('#label-dialog')).toBeVisible();
+  await page.locator('#label-text').fill('residual pathways');
+  await page.getByRole('button', { name: 'Rename' }).click();
+  await expect(page.locator('#label-dialog')).toBeHidden();
+});
+
 test('opens and cancels the add-fact dialog without invoking models', async ({ page }) => {
   await openWorkspace(page);
   await page.locator('#graph').dblclick({ position: { x: 60, y: 420 } });

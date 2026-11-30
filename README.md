@@ -184,6 +184,10 @@ Agent chat is optional and requires a separately installed provider plugin. Only
 working-document context are sent to the provider you configure; the rest of Arbrellis continues to
 work locally.
 
+Agent integrations use a vendor-neutral subprocess protocol. Codex uses the same boundary as
+external enterprise or local adapters; see [agent provider development](./docs/agent-provider-development.md)
+for the protocol, example, and implementation handoff.
+
 For the short technical rationale behind the bundled local models, see
 [model selection](./docs/model-selection.md).
 

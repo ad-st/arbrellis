@@ -23,6 +23,38 @@ test('loads the fixture graph and entity totals', async ({ page }) => {
   await expect(page.locator('[data-entity="chats"] [data-entity-count]')).toHaveText('0');
 });
 
+test('chooses among available agent providers when creating a chat', async ({ page }) => {
+  await page.route('**/api/agent-plugins', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      plugins: [
+        { id: 'codex', name: 'Codex', available: true },
+        { id: 'company-agent', name: 'Company agent', available: true },
+      ],
+    }),
+  }));
+  await page.route('**/api/chats', route => {
+    if (route.request().method() === 'POST') return route.fulfill({
+      status: 400, contentType: 'application/json', body: JSON.stringify({ error: 'test stop' }),
+    });
+    return route.fulfill({
+      status: 200, contentType: 'application/json', body: JSON.stringify({ chats: [], total: 0 }),
+    });
+  });
+  await openWorkspace(page);
+  await page.locator('[data-entity="chats"]').click();
+  await expect(page.locator('#drawer-add-fact')).toHaveText('New chat');
+  await page.locator('#drawer-add-fact').click();
+  await expect(page.locator('#provider-dialog')).toBeVisible();
+  const requestPromise = page.waitForRequest(request => (
+    request.url().endsWith('/api/chats') && request.method() === 'POST'
+  ));
+  await page.getByRole('button', { name: /Company agent/ }).click();
+  const request = await requestPromise;
+  expect(request.postDataJSON()).toEqual({ agent_plugin_id: 'company-agent' });
+});
+
 test('opens workspace data and explains browser update limitations', async ({ page }) => {
   await openWorkspace(page);
   await page.locator('#data').click();
@@ -108,6 +140,46 @@ test('explains model downloads before the first integration and preserves the fa
   await page.locator('#model-setup-cancel').click();
   await expect(page.locator('#fact-dialog')).toBeVisible();
   await expect(page.locator('#fact-text')).toHaveValue('KV caching reuses earlier attention states.');
+});
+
+test('shows live bytes, speed, elapsed time, and progress during model setup', async ({ page }) => {
+  await page.route('**/api/model-setup', route => {
+    if (route.request().method() === 'POST') return route.fulfill({
+      status: 200, contentType: 'application/json',
+      body: JSON.stringify({ id: 'setup-1', state: 'queued' }),
+    });
+    return route.fulfill({
+      status: 200, contentType: 'application/json',
+      body: JSON.stringify({
+        profile: 'standard', ready: false, standard_ready: false, enhanced_ready: false,
+        models: {
+          qwen: { cached: false }, bge: { cached: false }, t5gemma: { cached: false },
+        },
+      }),
+    });
+  });
+  await page.route('**/api/model-setup/jobs/setup-1', route => route.fulfill({
+    status: 200, contentType: 'application/json',
+    body: JSON.stringify({
+      id: 'setup-1', state: 'running',
+      stages: { qwen: 'running', bge: 'queued', t5gemma: 'disabled' },
+      progress: {
+        qwen: {
+          downloaded_bytes: 420_000_000, total_bytes: 1_250_000_000,
+          bytes_per_second: 5_200_000, elapsed_seconds: 12,
+          phase: 'downloading', total_is_estimate: true,
+        },
+      },
+    }),
+  }));
+  await page.goto('/');
+  await page.waitForFunction(() => window.__ARBRELLIS_READY__ === true);
+  await page.locator('#model-setup-submit').click();
+  await expect(page.locator('[data-setup-stage="qwen"]')).toHaveText('Downloading');
+  await expect(page.locator('[data-setup-transfer="qwen"]')).toContainText(
+    '420 MB of ~1.25 GB · 5.20 MB/s · 12s',
+  );
+  await expect(page.locator('[data-setup-meter="qwen"]')).toHaveJSProperty('value', 0.336);
 });
 
 test('keeps empty graph gestures available beneath the empty-state message', async ({ page }) => {

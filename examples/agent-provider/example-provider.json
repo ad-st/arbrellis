@@ -1,0 +1,8 @@
+{
+  "protocol_version": 1,
+  "id": "example",
+  "name": "Example provider",
+  "command": ["python3", "example_provider.py"],
+  "cwd": ".",
+  "capabilities": ["conversation", "streaming", "local-history"]
+}

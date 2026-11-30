@@ -32,6 +32,14 @@ Preserve these interaction decisions:
 
 See `docs/model-selection.md` for the short rationale.
 
+## Conversational agent providers
+
+All conversational providers, including the bundled Codex adapter, must use versioned external
+subprocess protocol documented in `docs/agent-provider-protocol.md`. Provider-specific SDKs,
+authentication, model selection, and enterprise configuration stay behind that boundary. Follow
+`docs/agent-provider-development.md` and keep document-command validation in Arbrellis core. Never
+add provider credentials to manifests, settings, archives, tests, or logs.
+
 ## Development
 
 Use Python 3.12 and Node.js 22. Run `npm run check` for source checks and `npm run test:ui` for the

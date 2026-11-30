@@ -1,5 +1,6 @@
 import os
 import sys
+import time
 import unittest
 from tempfile import TemporaryDirectory
 from pathlib import Path
@@ -13,6 +14,8 @@ from local_knowledge_models import (  # noqa: E402
     QWEN_MODEL,
     QWEN_REVISION,
     LocalKnowledgeModels,
+    ModelSetupMonitor,
+    _cache_bytes,
     normalize_label,
 )
 
@@ -49,6 +52,33 @@ class ModelConfigurationTests(unittest.TestCase):
             (snapshot / "model.safetensors").write_bytes(b"weights")
             status = LocalKnowledgeModels(t5_enabled=False).cache_status()
             self.assertTrue(status["models"]["qwen"]["cached"])
+
+    def test_cache_bytes_does_not_count_hard_links_twice(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            blob = root / "blob"
+            blob.write_bytes(b"12345678")
+            os.link(blob, root / "snapshot")
+            self.assertEqual(_cache_bytes((root,)), 8)
+
+    def test_model_setup_monitor_reports_bytes_speed_and_completion(self):
+        updates = []
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            monitor = ModelSetupMonitor(
+                "qwen", (root,), 10_000, lambda stage, state, detail: updates.append(
+                    (stage, state, detail)
+                )
+            )
+            monitor.start()
+            (root / "weights.incomplete").write_bytes(b"x" * 4_000)
+            time.sleep(0.65)
+            monitor.finish(True)
+        running = [detail for _, state, detail in updates if state == "running"]
+        self.assertTrue(any(detail["downloaded_bytes"] >= 4_000 for detail in running))
+        self.assertTrue(any(detail["bytes_per_second"] > 0 for detail in running))
+        self.assertEqual(updates[-1][1], "complete")
+        self.assertEqual(updates[-1][2]["downloaded_bytes"], 10_000)
 
 
 if __name__ == "__main__":

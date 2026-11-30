@@ -25,6 +25,111 @@ T5_REVISION = "f0debd90994f48ce76b61fff03330b353c00eafc"
 QWEN_REVISION = "c1899de289a04d12100db370d81485cdf75e47ca"
 CAPTION_VERSION = 1
 ProgressCallback = Callable[[str, str], None]
+ModelSetupProgressCallback = Callable[[str, str, dict[str, object] | None], None]
+
+# Pinned-model download sizes. They are deliberately marked as estimates in the
+# UI because Hub metadata and small tokenizer/config files can change without
+# changing the actual weights used by Arbrellis.
+MODEL_DOWNLOAD_BYTES = {
+    "qwen": 1_250_000_000,
+    "bge": 1_200_000_000,
+    "t5gemma": 2_000_000_000,
+}
+
+
+def _cache_bytes(roots: tuple[Path, ...]) -> int:
+    """Return unique bytes currently present below model cache roots."""
+    total = 0
+    seen: set[tuple[int, int]] = set()
+    for root in roots:
+        if not root.exists():
+            continue
+        for path in root.rglob("*"):
+            try:
+                if not path.is_file():
+                    continue
+                stat = path.stat()
+            except OSError:
+                continue
+            identity = (stat.st_dev, stat.st_ino)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            total += stat.st_size
+    return total
+
+
+class ModelSetupMonitor:
+    """Sample model-cache growth while a blocking loader downloads/prepares it."""
+
+    def __init__(
+        self,
+        stage: str,
+        roots: tuple[Path, ...],
+        expected_bytes: int,
+        progress: ModelSetupProgressCallback,
+    ) -> None:
+        self.stage = stage
+        self.roots = roots
+        self.expected_bytes = expected_bytes
+        self.progress = progress
+        self.started = time.monotonic()
+        self._last_time = self.started
+        self._last_bytes = _cache_bytes(roots)
+        self._speed = 0.0
+        self._stop = threading.Event()
+        self._thread = threading.Thread(
+            target=self._sample,
+            name=f"model-transfer-{stage}",
+            daemon=True,
+        )
+
+    def _details(self, current: int, phase: str) -> dict[str, object]:
+        total = max(self.expected_bytes, current)
+        return {
+            "downloaded_bytes": current,
+            "total_bytes": total,
+            "bytes_per_second": round(self._speed),
+            "elapsed_seconds": round(time.monotonic() - self.started),
+            "phase": phase,
+            "total_is_estimate": True,
+        }
+
+    def start(self) -> None:
+        phase = "loading" if self._last_bytes >= self.expected_bytes * 0.96 else "connecting"
+        self.progress(self.stage, "running", self._details(self._last_bytes, phase))
+        self._thread.start()
+
+    def _sample(self) -> None:
+        while not self._stop.wait(0.5):
+            now = time.monotonic()
+            current = _cache_bytes(self.roots)
+            elapsed = max(now - self._last_time, 0.001)
+            instant = max(0, current - self._last_bytes) / elapsed
+            self._speed = instant if self._speed == 0 else (self._speed * 0.65 + instant * 0.35)
+            age = now - self.started
+            if current >= self.expected_bytes * 0.96:
+                phase = "loading"
+            elif instant > 1024 or self._speed > 1024:
+                phase = "downloading"
+            elif age < 3:
+                phase = "connecting"
+            else:
+                phase = "waiting"
+            self.progress(self.stage, "running", self._details(current, phase))
+            self._last_time = now
+            self._last_bytes = current
+
+    def finish(self, success: bool) -> None:
+        self._stop.set()
+        self._thread.join(timeout=2)
+        current = _cache_bytes(self.roots)
+        state = "complete" if success else "failed"
+        details = self._details(current, "ready" if success else "failed")
+        if success:
+            details["downloaded_bytes"] = details["total_bytes"]
+            details["bytes_per_second"] = 0
+        self.progress(self.stage, state, details)
 
 
 def label_prompt(text: str) -> str:
@@ -128,29 +233,59 @@ class LocalKnowledgeModels:
             },
         }
 
-    def prepare(self, include_t5: bool, progress: ProgressCallback | None = None) -> None:
+    @staticmethod
+    def _setup_cache_roots(stage: str) -> tuple[Path, ...]:
+        if stage == "qwen":
+            return (CACHE / "huggingface" / "models--Qwen--Qwen3-0.6B",)
+        if stage == "bge":
+            return (CACHE / "models--qdrant--bge-large-en-v1.5-onnx",)
+        if stage == "t5gemma":
+            return (CACHE / "huggingface" / "models--google--t5gemma-b-b-prefixlm-it",)
+        raise ValueError(f"Unknown model setup stage: {stage}")
+
+    def _prepare_stage(
+        self,
+        stage: str,
+        loader: Callable[[], None],
+        progress: ModelSetupProgressCallback | None,
+    ) -> None:
+        monitor = None
+        if progress:
+            monitor = ModelSetupMonitor(
+                stage,
+                self._setup_cache_roots(stage),
+                MODEL_DOWNLOAD_BYTES[stage],
+                progress,
+            )
+            monitor.start()
+        try:
+            loader()
+        except Exception:
+            if monitor:
+                monitor.finish(False)
+            raise
+        if monitor:
+            monitor.finish(True)
+
+    def prepare(
+        self,
+        include_t5: bool,
+        progress: ModelSetupProgressCallback | None = None,
+    ) -> None:
         """Download/load the selected model profile before the first integration."""
         with self._lock:
             self.t5_enabled = include_t5
             self.t5_error = None
-            if progress:
-                progress("qwen", "running")
-            self._load_qwen()
-            if progress:
-                progress("qwen", "complete")
-                progress("bge", "running")
-            self._load_encoder()
-            if progress:
-                progress("bge", "complete")
+            self._prepare_stage("qwen", self._load_qwen, progress)
+            self._prepare_stage("bge", self._load_encoder, progress)
             if include_t5:
-                if progress:
-                    progress("t5gemma", "running")
-                if not self._load_t5():
-                    raise RuntimeError(self.t5_error or "T5Gemma could not be loaded.")
-                if progress:
-                    progress("t5gemma", "complete")
+                def load_t5() -> None:
+                    if not self._load_t5():
+                        raise RuntimeError(self.t5_error or "T5Gemma could not be loaded.")
+
+                self._prepare_stage("t5gemma", load_t5, progress)
             elif progress:
-                progress("t5gemma", "disabled")
+                progress("t5gemma", "disabled", None)
 
     @staticmethod
     def check_t5_access() -> dict[str, object]:

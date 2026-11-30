@@ -866,6 +866,11 @@
       color: #cfc1ff; background: #111d18; font: 700 8px/1 Inter, ui-sans-serif, system-ui, sans-serif;
     }
     .chat-send { color: #130d25; border-color: #b9a3ff; background: #b9a3ff; font-weight: 750; }
+    .provider-list { display: grid; gap: 8px; margin: 8px 0 2px; }
+    .provider-choice { display: grid; gap: 3px; width: 100%; padding: 11px 12px; text-align: left; }
+    .provider-choice strong { color: #dcebe4; font-size: 11px; }
+    .provider-choice small { color: #789286; font-size: 9px; line-height: 1.45; }
+    .provider-choice:disabled { cursor: not-allowed; opacity: .48; }
     @keyframes document-link-flow { to { stroke-dashoffset: -10; } }
     .fact-dialog {
       width: min(560px, calc(100vw - 32px));
@@ -918,10 +923,15 @@
     .model-setup-details a { color: #7ee2b8; }
     .model-setup-access { display: flex; align-items: center; gap: 9px; margin-top: 10px; }
     .model-setup-progress { display: grid; gap: 7px; margin-top: 14px; }
-    .model-setup-stage { display: grid; grid-template-columns: 1fr auto; padding: 9px 11px; border-radius: 9px; background: rgba(255,255,255,.035); font-size: 10px; }
+    .model-setup-stage { display: grid; grid-template-columns: 1fr auto; gap: 6px 12px; padding: 9px 11px; border-radius: 9px; background: rgba(255,255,255,.035); font-size: 10px; }
     .model-setup-stage [data-state="running"] { color: #7ee2b8; }
     .model-setup-stage [data-state="complete"] { color: #9becce; }
     .model-setup-stage [data-state="failed"] { color: #ef9d91; }
+    .model-setup-meter { grid-column: 1 / -1; width: 100%; height: 6px; border: 0; border-radius: 999px; overflow: hidden; background: rgba(255,255,255,.08); }
+    .model-setup-meter::-webkit-progress-bar { background: rgba(255,255,255,.08); border-radius: 999px; }
+    .model-setup-meter::-webkit-progress-value { background: #74dcb3; border-radius: 999px; transition: width .35s ease; }
+    .model-setup-meter::-moz-progress-bar { background: #74dcb3; border-radius: 999px; }
+    .model-setup-transfer { grid-column: 1 / -1; min-height: 13px; color: #789488; font-size: 9px; font-variant-numeric: tabular-nums; }
     @media (max-width: 600px) { .model-setup-options { grid-template-columns: 1fr; } }
     .empty, .error {
       position: fixed; inset: 0; display: grid; place-items: center;
@@ -1097,9 +1107,9 @@
         </div>
       </div>
       <div id="model-setup-progress" class="model-setup-progress" hidden>
-        <div class="model-setup-stage"><span>Qwen · concept labels</span><span data-setup-stage="qwen">Waiting</span></div>
-        <div class="model-setup-stage"><span>BGE · semantic vectors</span><span data-setup-stage="bge">Waiting</span></div>
-        <div class="model-setup-stage"><span>T5Gemma · optional captions</span><span data-setup-stage="t5gemma">Optional</span></div>
+        <div class="model-setup-stage"><span>Qwen · concept labels</span><span data-setup-stage="qwen">Waiting</span><progress class="model-setup-meter" data-setup-meter="qwen" max="1" value="0"></progress><span class="model-setup-transfer" data-setup-transfer="qwen">Not started</span></div>
+        <div class="model-setup-stage"><span>BGE · semantic vectors</span><span data-setup-stage="bge">Waiting</span><progress class="model-setup-meter" data-setup-meter="bge" max="1" value="0"></progress><span class="model-setup-transfer" data-setup-transfer="bge">Not started</span></div>
+        <div class="model-setup-stage"><span>T5Gemma · optional captions</span><span data-setup-stage="t5gemma">Optional</span><progress class="model-setup-meter" data-setup-meter="t5gemma" max="1" value="0"></progress><span class="model-setup-transfer" data-setup-transfer="t5gemma">Not selected</span></div>
       </div>
       <div id="model-setup-status" class="fact-status" role="status" aria-live="polite"></div>
       <div class="fact-actions">
@@ -1119,6 +1129,14 @@
         <button id="annotation-cancel" type="button">Cancel</button>
         <button id="annotation-save" class="primary" type="submit">Save</button>
       </div>
+    </form>
+  </dialog>
+  <dialog id="provider-dialog" class="fact-dialog">
+    <form class="fact-form" method="dialog">
+      <h2>Choose chat provider</h2>
+      <p>Providers receive this chat's conversation and working-document context.</p>
+      <div id="provider-list" class="provider-list"></div>
+      <div class="fact-actions"><button value="cancel">Cancel</button></div>
     </form>
   </dialog>
   <script>
@@ -1180,6 +1198,8 @@
     const annotationText = document.querySelector('#annotation-text');
     const annotationSource = document.querySelector('#annotation-source');
     const annotationStatus = document.querySelector('#annotation-status');
+    const providerDialog = document.querySelector('#provider-dialog');
+    const providerList = document.querySelector('#provider-list');
     const undoButton = document.querySelector('#undo');
     const redoButton = document.querySelector('#redo');
     let workspaceImportMode = 'merge';
@@ -2158,6 +2178,26 @@
       queued: 'Waiting', running: 'Preparing…', complete: 'Ready',
       disabled: 'Not selected', failed: 'Failed',
     };
+    const setupPhaseLabels = {
+      connecting: 'Connecting…', downloading: 'Downloading', waiting: 'Waiting for data…',
+      loading: 'Loading…', ready: 'Ready', failed: 'Failed',
+    };
+
+    function formatTransferBytes(value) {
+      const bytes = Math.max(0, Number(value) || 0);
+      if (bytes < 1000) return `${Math.round(bytes)} B`;
+      const units = ['kB', 'MB', 'GB', 'TB'];
+      let amount = bytes;
+      let unit = -1;
+      do { amount /= 1000; unit += 1; } while (amount >= 1000 && unit < units.length - 1);
+      return `${amount >= 100 ? amount.toFixed(0) : amount >= 10 ? amount.toFixed(1) : amount.toFixed(2)} ${units[unit]}`;
+    }
+
+    function formatSetupElapsed(value) {
+      const seconds = Math.max(0, Math.round(Number(value) || 0));
+      const minutes = Math.floor(seconds / 60);
+      return minutes ? `${minutes}m ${String(seconds % 60).padStart(2, '0')}s` : `${seconds}s`;
+    }
 
     function updateModelSetupChoice() {
       const profile = modelSetupForm.elements['model-profile'].value;
@@ -2170,11 +2210,32 @@
       modelSetupSubmit.textContent = `${cached ? 'Use' : 'Download'} ${profile} models`;
     }
 
-    function updateModelSetupStages(stages = {}) {
+    function updateModelSetupStages(stages = {}, transfers = {}) {
       for (const element of document.querySelectorAll('[data-setup-stage]')) {
         const state = stages[element.dataset.setupStage] || 'queued';
-        element.textContent = setupStateLabels[state] || state;
+        const transfer = transfers[element.dataset.setupStage] || {};
+        const phase = transfer.phase;
+        element.textContent = state === 'running' && phase
+          ? (setupPhaseLabels[phase] || setupStateLabels[state])
+          : (setupStateLabels[state] || state);
         element.dataset.state = state;
+        const meter = document.querySelector(`[data-setup-meter="${element.dataset.setupStage}"]`);
+        const detail = document.querySelector(`[data-setup-transfer="${element.dataset.setupStage}"]`);
+        const downloaded = Math.max(0, Number(transfer.downloaded_bytes) || 0);
+        const total = Math.max(0, Number(transfer.total_bytes) || 0);
+        if (meter) meter.value = state === 'complete' ? 1 : (total ? Math.min(.99, downloaded / total) : 0);
+        if (!detail) continue;
+        if (state === 'disabled') detail.textContent = 'Not selected';
+        else if (state === 'queued') detail.textContent = 'Not started';
+        else if (state === 'complete') detail.textContent = `${formatTransferBytes(total || downloaded)} available locally`;
+        else if (state === 'failed') detail.textContent = 'Preparation stopped with an error';
+        else {
+          const amount = total
+            ? `${formatTransferBytes(downloaded)} of ~${formatTransferBytes(total)}`
+            : formatTransferBytes(downloaded);
+          const speed = `${formatTransferBytes(transfer.bytes_per_second)}/s`;
+          detail.textContent = `${amount} · ${speed} · ${formatSetupElapsed(transfer.elapsed_seconds)}`;
+        }
       }
     }
 
@@ -2226,7 +2287,7 @@
       const response = await fetch(`/api/model-setup/jobs/${encodeURIComponent(jobId)}`);
       const job = await response.json();
       if (!response.ok) throw new Error(job.error || `HTTP ${response.status}`);
-      updateModelSetupStages(job.stages);
+      updateModelSetupStages(job.stages, job.progress);
       if (job.state === 'failed') throw new Error(job.error || 'Model setup failed.');
       if (job.state !== 'complete') {
         setTimeout(() => pollModelSetup(jobId).catch(failModelSetup), 500);
@@ -3485,8 +3546,40 @@
       if (activeEntity === 'chats' && selectedChatId === null) renderChatsList();
     }
 
+    function chooseAgentPlugin() {
+      const available = agentPlugins.filter(plugin => plugin.available !== false);
+      if (available.length === 1) return Promise.resolve(available[0].id);
+      providerList.replaceChildren();
+      agentPlugins.forEach(plugin => {
+        const button = document.createElement('button');
+        button.type = 'button'; button.className = 'provider-choice';
+        button.disabled = plugin.available === false;
+        const name = document.createElement('strong'); name.textContent = plugin.name || plugin.id;
+        const detail = document.createElement('small');
+        detail.textContent = plugin.available === false
+          ? (plugin.reason || 'This provider is unavailable.')
+          : `Provider ID: ${plugin.id}`;
+        button.append(name, detail);
+        button.addEventListener('click', () => providerDialog.close(plugin.id));
+        providerList.append(button);
+      });
+      if (!agentPlugins.length) {
+        const empty = document.createElement('div'); empty.className = 'queue-empty';
+        empty.textContent = 'No agent providers are configured.'; providerList.append(empty);
+      }
+      providerDialog.returnValue = 'cancel';
+      providerDialog.showModal();
+      return new Promise(resolve => {
+        providerDialog.addEventListener('close', () => {
+          const selected = providerDialog.returnValue;
+          resolve(selected && selected !== 'cancel' ? selected : null);
+        }, { once: true });
+      });
+    }
+
     async function createChat() {
-      const pluginId = agentPlugins[0]?.id || 'codex';
+      const pluginId = await chooseAgentPlugin();
+      if (!pluginId) return;
       const response = await fetch('/api/chats', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ agent_plugin_id: pluginId }),
@@ -5063,6 +5156,12 @@
       if (event.propertyName === 'width') scheduleDocumentLinks();
     });
     document.addEventListener('contextmenu', event => {
+      if (providerDialog.open) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        providerDialog.close('cancel');
+        return;
+      }
       if (dataDialog.open) {
         event.preventDefault();
         event.stopImmediatePropagation();

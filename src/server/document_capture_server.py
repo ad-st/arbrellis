@@ -7,6 +7,7 @@ import argparse
 import json
 import math
 import mimetypes
+import os
 import re
 import secrets
 import sqlite3
@@ -19,16 +20,28 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-import numpy as np
-
-from agent_plugins import AgentPluginRegistry, CodexAgentPlugin
-from local_knowledge_models import (
-    BGE_MODEL,
-    CAPTION_VERSION,
-    KnowledgeAnalysis,
-    LocalKnowledgeModels,
-    ProgressCallback,
+from agent_plugins import (
+    AgentMessage,
+    AgentPluginRegistry,
+    AgentTurnRequest,
+    built_in_codex_plugin,
+    load_external_agent_plugins,
+    serve_agent_provider,
 )
+from codex_agent_provider import CodexAgentProvider
+
+# Provider sidecars re-enter this executable, but do not need the multi-gigabyte local-model stack.
+# Avoid importing torch/transformers merely to relay one chat turn.
+if "--agent-provider" not in sys.argv:
+    import numpy as np
+
+    from local_knowledge_models import (
+        BGE_MODEL,
+        CAPTION_VERSION,
+        KnowledgeAnalysis,
+        LocalKnowledgeModels,
+        ProgressCallback,
+    )
 from workspace_persistence import (
     CURRENT_SCHEMA_VERSION,
     backup_database_bytes,
@@ -55,6 +68,15 @@ MAX_DOCUMENT_LENGTH = 2_000_000
 FACT_EDGE_CACHE_VERSION = 1
 PERFORMANCE_SAMPLES: list[dict[str, object]] = []
 PERFORMANCE_SAMPLES_LOCK = threading.Lock()
+
+AGENT_SYSTEM_INSTRUCTIONS = (
+    "You are the conversational research assistant inside Arbrellis, a personal knowledge "
+    "manager. The application may give you a virtual working document and a document-command "
+    "protocol. Treat that protocol as your primary workspace: put durable research knowledge "
+    "in the document and use chat to coordinate and briefly report changes. Do not inspect or "
+    "modify local files, run commands, or use tools; the application itself validates and applies "
+    "your document commands."
+)
 
 LEGACY_SAMPLE_TEXT = """Attention allows a language model to decide which earlier tokens matter most for the current token. Multi-head attention performs several such comparisons in parallel, allowing different heads to represent different relationships.
 
@@ -1156,7 +1178,7 @@ class CaptureStore:
     def complete_chat_turn(
         self,
         chat_id: str,
-        provider_conversation_id: str,
+        provider_conversation_id: str | None,
         answer: str,
         first_prompt: str,
     ) -> dict:
@@ -2283,7 +2305,19 @@ class CaptureApplication:
         )
         agent_workspace = db_path.parent / "agent-workspace"
         agent_workspace.mkdir(parents=True, exist_ok=True)
-        self.agent_plugins = AgentPluginRegistry([CodexAgentPlugin(agent_workspace)])
+        provider_directory = Path(
+            os.environ.get("ARBRELLIS_AGENT_PROVIDER_DIR", db_path.parent / "agent-providers")
+        )
+        provider_directory.mkdir(parents=True, exist_ok=True)
+        external_providers = []
+        for provider in load_external_agent_plugins(provider_directory):
+            if provider.id == "codex":
+                print("Ignoring external agent provider with reserved ID 'codex'.", file=sys.stderr)
+                continue
+            external_providers.append(provider)
+        self.agent_plugins = AgentPluginRegistry(
+            [built_in_codex_plugin(agent_workspace), *external_providers]
+        )
         self._capture_lock = threading.Lock()
         self._jobs_lock = threading.Lock()
         self._jobs: dict[str, dict[str, object]] = {}
@@ -2337,15 +2371,24 @@ class CaptureApplication:
                 "profile": profile,
                 "state": "queued",
                 "stages": stages,
+                "progress": {},
                 "error": None,
             }
             self._model_setup_jobs[job_id] = job
 
-        def update(stage: str, state: str) -> None:
+        def update(
+            stage: str,
+            state: str,
+            details: dict[str, object] | None = None,
+        ) -> None:
             with self._model_setup_lock:
                 stages = self._model_setup_jobs[job_id]["stages"]
                 assert isinstance(stages, dict)
                 stages[stage] = state
+                progress = self._model_setup_jobs[job_id]["progress"]
+                assert isinstance(progress, dict)
+                if details is not None:
+                    progress[stage] = dict(details)
 
         def work() -> None:
             with self._model_setup_lock:
@@ -2373,7 +2416,13 @@ class CaptureApplication:
             job = self._model_setup_jobs.get(job_id)
             if job is None:
                 raise KeyError(job_id)
-            return dict(job)
+            result = dict(job)
+            result["stages"] = dict(job.get("stages", {}))
+            result["progress"] = {
+                str(stage): dict(details)
+                for stage, details in dict(job.get("progress", {})).items()
+            }
+            return result
 
     def list_agent_plugins(self) -> list[dict[str, object]]:
         return self.agent_plugins.list()
@@ -2415,6 +2464,10 @@ class CaptureApplication:
                 raise ValueError("Chat references must point into this chat's working document.")
         plugin_id, conversation_id = self.store.chat_provider_state(chat_id)
         plugin = self.agent_plugins.get(plugin_id)
+        history = tuple(
+            AgentMessage(str(message["role"]), str(message["content"]))
+            for message in self.store.get_chat(chat_id)["messages"]
+        )
         user_message = self.store.add_chat_message(chat_id, "user", content, references)
         reference_text = "\n\n".join(
             f"REFERENCE {index + 1} [{int(reference['document_start'])}:{int(reference['document_end'])}]:\n"
@@ -2453,6 +2506,13 @@ ATTACHED REFERENCES:
 
 USER MESSAGE:
 {content}"""
+        turn_request = AgentTurnRequest(
+            conversation_id=conversation_id,
+            system_instructions=AGENT_SYSTEM_INSTRUCTIONS,
+            messages=history,
+            prompt=agent_prompt,
+            metadata={"chat_id": chat_id, "mode": mode},
+        )
         job_id = uuid.uuid4().hex
         job: dict[str, object] = {
             "id": job_id,
@@ -2476,7 +2536,7 @@ USER MESSAGE:
             with self._chat_jobs_lock:
                 self._chat_jobs[job_id]["state"] = "running"
             try:
-                result = plugin.run_turn(conversation_id, agent_prompt, on_delta)
+                result = plugin.run_turn(turn_request, on_delta)
                 edit_status = ""
                 try:
                     visible_answer, command_payload = self._parse_document_commands(result.answer)
@@ -2492,7 +2552,18 @@ USER MESSAGE:
                     )
                     with self._chat_jobs_lock:
                         self._chat_jobs[job_id]["partial"] = ""
-                    result = plugin.run_turn(result.conversation_id, correction, on_delta)
+                    correction_request = AgentTurnRequest(
+                        conversation_id=result.conversation_id,
+                        system_instructions=AGENT_SYSTEM_INSTRUCTIONS,
+                        messages=(
+                            *history,
+                            AgentMessage("user", agent_prompt),
+                            AgentMessage("assistant", result.answer),
+                        ),
+                        prompt=correction,
+                        metadata={"chat_id": chat_id, "mode": mode, "correction": True},
+                    )
+                    result = plugin.run_turn(correction_request, on_delta)
                     visible_answer, command_payload = self._parse_document_commands(result.answer)
                     if command_payload is None:
                         raise RuntimeError("The agent did not produce the required document update.")
@@ -3623,11 +3694,27 @@ def parse_args() -> argparse.Namespace:
         "--auth-token",
         help="Require this bearer/session token (used by the desktop shell).",
     )
+    parser.add_argument(
+        "--agent-provider",
+        choices=("codex",),
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument("--agent-workspace", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--provider-executable", help=argparse.SUPPRESS)
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
+    if args.agent_provider:
+        if args.agent_provider != "codex" or args.agent_workspace is None:
+            raise SystemExit("The built-in provider requires --agent-workspace.")
+        args.agent_workspace.mkdir(parents=True, exist_ok=True)
+        provider = CodexAgentProvider(
+            args.agent_workspace,
+            args.provider_executable or "codex",
+        )
+        raise SystemExit(serve_agent_provider(provider))
     if args.legacy_db:
         migrate_database_location(args.legacy_db, args.db)
     backup_path = initialize_database(args.db)

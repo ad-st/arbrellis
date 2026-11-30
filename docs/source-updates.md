@@ -11,9 +11,9 @@ The installer creates:
 ~/Library/Application Support/Arbrellis/source/
 ├── repository.git
 ├── config.json
-├── current -> versions/v0.2.0
+├── current -> versions/v0.2.1
 ├── versions/
-│   └── v0.2.0/
+│   └── v0.2.1/
 ├── bin/arbrellis
 ├── bin/arbrellis-rollback
 ├── update.log

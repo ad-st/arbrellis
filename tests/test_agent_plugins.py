@@ -115,13 +115,7 @@ class AgentProviderTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             fake_cli = ROOT / "tests" / "fixtures" / "fake_codex_cli.py"
-            executable = directory / "fake-codex"
-            executable.write_text(
-                f"#!{sys.executable}\nexec(compile(open({str(fake_cli)!r}).read(), {str(fake_cli)!r}, 'exec'))\n",
-                encoding="utf-8",
-            )
-            executable.chmod(0o700)
-            with patch.dict("os.environ", {"ARBRELLIS_CODEX_PATH": str(executable)}):
+            with patch.dict("os.environ", {"ARBRELLIS_CODEX_PATH": str(fake_cli)}):
                 plugin = built_in_codex_plugin(directory / "workspace")
                 self.assertIsInstance(plugin, SubprocessAgentPlugin)
                 deltas: list[str] = []

@@ -106,12 +106,12 @@ jobs:
             requirements/common.txt
       - name: Install managed macOS source release
         env:
-          ARBRELLIS_SOURCE_ROOT: ${{ runner.temp }}/arbrellis-managed-source
+          ARBRELLIS_SOURCE_ROOT: ${{ runner.temp }}/Arbrellis Application Support/source
           ARBRELLIS_APPLICATIONS_DIR: ${{ runner.temp }}/Applications
         run: npm run install:source:mac
       - name: Test managed source desktop
         env:
-          ARBRELLIS_SOURCE_ROOT: ${{ runner.temp }}/arbrellis-managed-source
+          ARBRELLIS_SOURCE_ROOT: ${{ runner.temp }}/Arbrellis Application Support/source
         run: python tests/smoke/desktop.py "$ARBRELLIS_SOURCE_ROOT/bin/arbrellis"
 
   publish:

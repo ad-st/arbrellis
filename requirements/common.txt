@@ -1,5 +1,5 @@
 fastembed==0.7.4
-huggingface-hub==1.33.0
+huggingface-hub==2.5.0
 numpy==2.5.5
 sentencepiece==0.2.3
 transformers==5.23.0

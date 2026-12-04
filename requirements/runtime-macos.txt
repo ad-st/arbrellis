@@ -1,2 +1,2 @@
 -r common.txt
-torch==2.15.0
+torch==2.15.0+cpu

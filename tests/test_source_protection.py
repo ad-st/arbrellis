@@ -179,7 +179,7 @@ class SourceProtectionTests(unittest.TestCase):
                     self.new_workspace()
                 outcomes = self.interleave(
                     lambda: self.protect(kind), self.replace,
-                    lambda sql: "SELECT content, revision, is_workspace FROM documents" in sql,
+                    lambda sql: "content, revision, is_workspace FROM documents" in sql,
                 )
                 self.assertNotIsInstance(outcomes["first"], Exception)
                 self.assertIsInstance(outcomes["second"], ValueError)

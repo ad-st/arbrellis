@@ -3084,7 +3084,11 @@
       }
     }
 
+    const readerSourceSnapshots = new WeakMap();
     function renderDocumentContent(container, doc) {
+      readerSourceSnapshots.set(container, Object.freeze({
+        id: doc.id, uid: doc.uid, name: doc.name, revision: doc.revision, content: doc.content,
+      }));
       container.replaceChildren();
       const factRanges = documentFactRanges(doc);
       factRanges.annotationRanges = documentAnnotationRanges(doc);
@@ -3180,30 +3184,33 @@
       const preview = entityContent.querySelector('.document-preview');
       const selection = window.getSelection();
       if (!preview || !selection || !selection.rangeCount || selection.isCollapsed) { bar.hidden = true; return; }
+      const displayedDocument = readerSourceSnapshots.get(preview);
+      if (!displayedDocument) { bar.hidden = true; return; }
       const range = selection.getRangeAt(0);
       if (!preview.contains(range.commonAncestorContainer)) { bar.hidden = true; return; }
       const sourceRange = selectedSourceRange(preview, range);
       if (!sourceRange) { bar.hidden = true; return; }
       const low = Math.min(sourceRange.start, sourceRange.end), high = Math.max(sourceRange.start, sourceRange.end);
-      const canonicalRange = domRangeToSource(selectedDocument.content, low, high);
+      const canonicalRange = domRangeToSource(displayedDocument.content, low, high);
       if (!canonicalRange) { bar.hidden = true; return; }
-      const highlight = selectedDocument.content.slice(low, high);
+      const highlight = displayedDocument.content.slice(low, high);
       if (!highlight.trim()) { bar.hidden = true; return; }
-      const sourceSegments = integrableSourceSegments(preview, range, selectedDocument.content);
-      const canonicalSegments = sourceSegments.map(segment => domRangeToSource(selectedDocument.content, segment.start, segment.end));
+      const sourceSegments = integrableSourceSegments(preview, range, displayedDocument.content);
+      const canonicalSegments = sourceSegments.map(segment => domRangeToSource(displayedDocument.content, segment.start, segment.end));
       if (canonicalSegments.some(segment => !segment)) { bar.hidden = true; return; }
-      const integrationHighlight = sourceSegmentsText(selectedDocument.content, sourceSegments);
-      const lineStart = selectedDocument.content.lastIndexOf('\n', low - 1) + 1;
-      const nextBreak = selectedDocument.content.indexOf('\n', high);
-      const lineEnd = nextBreak < 0 ? selectedDocument.content.length : nextBreak;
+      const integrationHighlight = sourceSegmentsText(displayedDocument.content, sourceSegments);
+      const lineStart = displayedDocument.content.lastIndexOf('\n', low - 1) + 1;
+      const nextBreak = displayedDocument.content.indexOf('\n', high);
+      const lineEnd = nextBreak < 0 ? displayedDocument.content.length : nextBreak;
       documentSelection = {
         highlight,
-        document_id: Number(selectedDocument.id),
-        document_revision: selectedDocument.revision,
-        source: selectedDocument.name,
-        context: selectedDocument.content.slice(lineStart, lineEnd).trim(),
+        context: displayedDocument.content.slice(lineStart, lineEnd).trim(),
+        document_id: displayedDocument.id,
+        source: displayedDocument.name,
         document_start: canonicalRange.start,
         document_end: canonicalRange.end,
+        document_revision: displayedDocument.revision,
+        document_uid: displayedDocument.uid,
         integration_highlight: integrationHighlight,
         source_segments: canonicalSegments.map(segment => [segment.start, segment.end]),
       };
@@ -3267,7 +3274,7 @@
         ? selectedChat?.messages?.find(message => message.id === messageId)?.content || ''
         : selectedDocument?.content || '';
       annotationSource.textContent = Number.isInteger(start) && Number.isInteger(end)
-        ? sourceRangeText(sourceContent, start, end).trim()
+        ? (annotation ? sourceRangeText(sourceContent, start, end) : selection?.highlight || '').trim()
         : '';
       annotationText.value = annotation?.note || '';
       annotationStatus.textContent = '';
@@ -3303,6 +3310,7 @@
               document_start: annotationSelection?.document_start,
               document_end: annotationSelection?.document_end,
               document_revision: annotationSelection?.document_revision,
+              document_uid: annotationSelection?.document_uid,
               quote: annotationSelection?.highlight,
             };
         const response = await fetch(path, {
@@ -3504,10 +3512,10 @@
             highlight: selection.integration_highlight,
             context: selection.context,
             document_id: selection.document_id,
-            document_revision: selection.document_revision,
             document_start: selection.document_start,
             document_end: selection.document_end,
             document_revision: selection.document_revision,
+            document_uid: selection.document_uid,
             source_segments: selection.source_segments,
           }),
         });
@@ -3722,7 +3730,7 @@
       [reference, annotate, extract].forEach(button => button.addEventListener('mousedown', event => event.preventDefault()));
       reference.addEventListener('click', () => {
         if (!documentSelection || !chat.document) return;
-        const item = { document_id: documentSelection.document_id, document_revision: documentSelection.document_revision, document_start: documentSelection.document_start, document_end: documentSelection.document_end, quote: documentSelection.highlight };
+        const item = { document_id: Number(documentSelection.document_id), document_start: documentSelection.document_start, document_end: documentSelection.document_end, document_revision: documentSelection.document_revision, document_uid: documentSelection.document_uid, quote: documentSelection.highlight };
         if (!pendingChatReferences.some(existing => existing.document_start === item.document_start && existing.document_end === item.document_end)) pendingChatReferences.push(item);
         window.getSelection()?.removeAllRanges(); documentSelection = null; renderChatDetail(chat);
       });
@@ -3770,7 +3778,7 @@
           const openReference = () => { if (!viewRange) return; const target = [...preview.querySelectorAll('.document-source-fragment')].find(fragment => Number(fragment.dataset.sourceStart) <= viewRange.start && Number(fragment.dataset.sourceEnd) > viewRange.start); target?.scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' }); };
           card.addEventListener('click', openReference);
           card.addEventListener('keydown', event => { if (viewRange && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); openReference(); } });
-          referenceSourceRange(item, chat.document).then(range => {
+          referenceSourceRange(item, readerSourceSnapshots.get(preview)).then(range => {
             if (!card.isConnected) return;
             viewRange = range;
             if (range) {

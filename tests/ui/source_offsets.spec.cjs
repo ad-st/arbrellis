@@ -52,13 +52,13 @@ for (const [name, content, quote] of [
     const fact = { id: 901, highlight: quote, label: 'saved evidence', document_start: start,
       document_end: end, source_segments: [[start, end]] };
     const annotation = { id: 902, note: 'Saved note', document_start: start, document_end: end };
-    const doc = { id: 900, name: 'unicode.txt', content, revision: 7, facts: [fact], annotations: [annotation] };
+    const doc = { id: 900, uid: 'selected-source-uid', name: 'unicode.txt', content, revision: 7, facts: [fact], annotations: [annotation] };
     await showDocument(page, doc);
     await expect(page.locator('.document-fact-extract')).toHaveText(quote);
     await expect(page.locator('.document-annotation')).toHaveText(quote);
     const selected = await selectText(page, quote);
     expect(selected).toMatchObject({ highlight: quote, integration_highlight: quote,
-      document_start: start, document_end: end, document_revision: 7, source_segments: [[start, end]] });
+      document_start: start, document_end: end, document_revision: 7, document_uid: 'selected-source-uid', source_segments: [[start, end]] });
     expect(await page.evaluate(() => JSON.stringify(selectedDocument))).toBe(JSON.stringify(doc));
 
     await page.locator('.document-annotate-button').click();
@@ -70,7 +70,7 @@ for (const [name, content, quote] of [
     const request = page.waitForRequest(request => request.url().endsWith('/api/documents/900/annotations'));
     await page.locator('#annotation-save').click();
     expect((await request).postDataJSON()).toEqual({ note: 'New note', document_start: start,
-      document_end: end, document_revision: 7, quote });
+      document_end: end, document_revision: 7, document_uid: 'selected-source-uid', quote });
     await page.locator('#annotation-cancel').click();
 
     await selectText(page, quote);
@@ -80,7 +80,7 @@ for (const [name, content, quote] of [
     const capture = page.waitForRequest(request => request.url().endsWith('/api/integrations'));
     await page.locator('.document-extract-button').click();
     expect((await capture).postDataJSON()).toMatchObject({ highlight: quote, document_start: start,
-      document_end: end, document_revision: 7, source_segments: [[start, end]] });
+      document_end: end, document_revision: 7, document_uid: 'selected-source-uid', source_segments: [[start, end]] });
   });
 }
 
@@ -150,7 +150,7 @@ test('working-document references and existing message metadata keep canonical r
   expect(selected).toMatchObject({ document_start: start, document_end: end, document_revision: 3 });
   await page.locator('.chat-reference-action').click();
   expect(await page.evaluate(() => pendingChatReferences)).toEqual([{ document_id: 900,
-    document_start: start, document_end: end, document_revision: 3, quote: 'Alpha' }]);
+    document_start: start, document_end: end, document_revision: 3, document_uid: 'source-uid', quote: 'Alpha' }]);
   await page.evaluate(() => {
     const note = chatMessageDocument(selectedChat.messages[0]).annotations[0];
     openAnnotationDialog({ ...note, chat_message_id: selectedChat.messages[0].id });
@@ -283,4 +283,31 @@ test('a reference already hovered gains source focus when verification finishes'
   await page.evaluate(() => window.finishReferenceHash());
   await expect(card).toHaveAttribute('data-reference-state', 'current');
   await expect(page.locator('.is-reference-focus')).toHaveText('Alpha');
+});
+
+test('pending references retain the selected source UID across replacement with reused id and revision', async ({ page }) => {
+  await openWorkspace(page);
+  await page.evaluate(() => {
+    const chat = { id: 'c1', title: 'Unicode chat', agent_plugin_id: 'codex', messages: [],
+      document: { id: 900, uid: 'original-uid', name: 'workspace.md', content: '😀 Alpha tail',
+        revision: 3, facts: [], annotations: [] } };
+    activeEntity = 'chats'; selectedChat = chat; selectedChatId = chat.id;
+    selectedDocument = chat.document; entityPanel.hidden = false; renderChatDetail(chat);
+  });
+  const selection = await selectText(page, 'Alpha');
+  expect(selection.document_uid).toBe('original-uid');
+  await page.evaluate(() => {
+    selectedChat.document = { ...selectedChat.document, uid: 'replacement-uid' };
+    selectedDocument = selectedChat.document;
+  });
+  await page.locator('.chat-reference-action').click();
+  expect(await page.evaluate(() => pendingChatReferences)).toEqual([{ document_id: 900,
+    document_start: 2, document_end: 7, document_revision: 3, document_uid: 'original-uid', quote: 'Alpha' }]);
+  await page.route('**/api/chats/c1/messages', route => route.fulfill({ status: 400,
+    contentType: 'application/json', body: JSON.stringify({ error: 'The reference source identity changed.' }) }));
+  await page.locator('.chat-composer textarea').fill('Inspect this quote');
+  const request = page.waitForRequest(request => request.url().endsWith('/api/chats/c1/messages'));
+  await page.locator('.chat-send').click();
+  expect((await request).postDataJSON().references[0].document_uid).toBe('original-uid');
+  await expect(page.locator('.chat-detail')).toContainText('The reference source identity changed.');
 });

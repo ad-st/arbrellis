@@ -197,11 +197,15 @@ class RecoveredDocumentTests(unittest.TestCase):
                 "INSERT INTO document_annotations (document_id, document_start, document_end, note) "
                 "VALUES (?, 100, 110, 'Original selection is unknown')", (document["id"],)
             )
-        self.store.add(
-            "recovered.md", "Saved text no longer at this range.", "", self.analysis,
-            document_id=document["id"], document_start=0, document_end=5,
-            source_segments=[[0, 5]],
-        )
+            # Model damaged historical data directly; current source writers
+            # correctly reject a quote that does not match these bounds.
+            connection.execute(
+                "INSERT INTO citations "
+                "(source, highlight, context, label, embedding_model, embedding, "
+                "document_id, document_start, document_end, source_segments) "
+                "VALUES ('recovered.md', 'Saved text no longer at this range.', '', ?, ?, ?, ?, 0, 5, ?)",
+                (self.analysis.label, "legacy-model", self.analysis.vector.tobytes(), document["id"], "[[0, 5]]"),
+            )
         before = self.durable_state(self.database)
         initialize_database(self.database)
         self.assertEqual(self.durable_state(self.database), before)

@@ -512,7 +512,6 @@ def initialize_database(db_path: Path) -> Path | None:
             "CREATE INDEX IF NOT EXISTS citations_chat_lookup ON citations (chat_message_id, id)"
         )
         _migrate_legacy_documents(connection)
-        _repair_recovered_documents(connection)
         for table in (
             "documents",
             "document_annotations",
@@ -559,72 +558,60 @@ def _migrate_legacy_documents(connection: sqlite3.Connection) -> None:
         ).fetchall()
         if not rows:
             continue
-        recovered = source != "Sample document"
-        if recovered:
-            contexts: list[str] = []
-            for row in rows:
-                context = str(row["context"] or row["highlight"]).strip()
-                if context and context not in contexts:
-                    contexts.append(context)
-            content = "\n\n--- recovered excerpt ---\n\n".join(contexts)
-        else:
-            content = LEGACY_SAMPLE_TEXT
+        known_sample = source == "Sample document"
+        recovered = not known_sample
+        content = LEGACY_SAMPLE_TEXT if known_sample else ""
+        separator = "\n\n--- recovered excerpt ---\n\n"
+        context_ranges: dict[str, tuple[int, int]] = {}
+        for row in rows:
+            context = str(row["context"] or row["highlight"])
+            if context in context_ranges:
+                continue
+            start = LEGACY_SAMPLE_TEXT.find(context) if known_sample and context else -1
+            # The known sample can retain its original source. Other legacy
+            # sources have only saved contexts, which form a new snapshot.
+            if start >= 0 and LEGACY_SAMPLE_TEXT.find(context, start + 1) < 0:
+                context_ranges[context] = (start, start + len(context))
+                continue
+            start = len(content) + (len(separator) if content else 0)
+            content += (separator if content else "") + context
+            context_ranges[context] = (start, start + len(context))
+            recovered = True
+
+        selections: list[tuple[int, int | None, int | None]] = []
+        for row in rows:
+            highlight = str(row["highlight"])
+            context = str(row["context"] or row["highlight"])
+            context_start, _ = context_ranges[context]
+            start = context.find(highlight) if highlight else -1
+            if start >= 0 and context.find(highlight, start + 1) < 0:
+                start += context_start
+                end = start + len(highlight)
+            elif highlight:
+                # Formatting may separate the saved words, or a repeated quote
+                # may have no unique original occurrence. Keep all context and
+                # anchor a clearly separated copy of the exact saved excerpt.
+                start = len(content) + (len(separator) if content else 0)
+                content += (separator if content else "") + highlight
+                end = start + len(highlight)
+                recovered = True
+            else:
+                start = end = None
+            selections.append((int(row["id"]), start, end))
         cursor = connection.execute(
             "INSERT INTO documents (name, content, recovered) VALUES (?, ?, ?)",
             (source, content, int(recovered)),
         )
         document_id = int(cursor.lastrowid)
-        search_from = 0
-        for row in rows:
-            highlight = str(row["highlight"])
-            start = content.find(highlight, search_from)
-            if start < 0:
-                start = content.find(highlight)
-            end = start + len(highlight) if start >= 0 else None
+        for citation_id, start, end in selections:
             connection.execute(
                 """
                 UPDATE citations
                 SET document_id = ?, document_start = ?, document_end = ?
                 WHERE id = ?
                 """,
-                (document_id, start if start >= 0 else None, end, int(row["id"])),
+                (document_id, start, end, citation_id),
             )
-            if end is not None:
-                search_from = end
-
-
-def _repair_recovered_documents(connection: sqlite3.Connection) -> None:
-    """Keep legacy excerpt documents searchable even when Markdown was stripped."""
-    documents = connection.execute(
-        "SELECT id FROM documents WHERE recovered = 1 ORDER BY id"
-    ).fetchall()
-    separator = "\n\n--- recovered excerpt ---\n\n"
-    for document in documents:
-        document_id = int(document["id"])
-        facts = connection.execute(
-            "SELECT id, highlight FROM citations WHERE document_id = ? ORDER BY id",
-            (document_id,),
-        ).fetchall()
-        if not facts:
-            continue
-        parts = [str(fact["highlight"]) for fact in facts]
-        content = separator.join(parts)
-        connection.execute(
-            "UPDATE documents SET content = ? WHERE id = ?", (content, document_id)
-        )
-        cursor = 0
-        for index, fact in enumerate(facts):
-            highlight = parts[index]
-            start = cursor
-            end = start + len(highlight)
-            connection.execute(
-                """
-                UPDATE citations SET document_start = ?, document_end = ?
-                WHERE id = ?
-                """,
-                (start, end, int(fact["id"])),
-            )
-            cursor = end + (len(separator) if index + 1 < len(facts) else 0)
 
 
 class CaptureStore:

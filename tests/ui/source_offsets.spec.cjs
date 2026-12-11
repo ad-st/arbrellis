@@ -258,3 +258,29 @@ test('a verified current reference supports keyboard navigation to its canonical
   await card.press('Enter');
   expect(await page.evaluate(() => window.referenceJumps)).toEqual(['Alpha']);
 });
+
+test('a reference already hovered gains source focus when verification finishes', async ({ page }) => {
+  await openWorkspace(page);
+  const content = '😀 Alpha tail';
+  const item = { document_id: 900, document_start: 2, document_end: 7, quote: 'Alpha', state: 'current',
+    source_uid: 'source-uid', source_revision: 3, source_fingerprint: fingerprint(content) };
+  await page.evaluate(({ content, item }) => {
+    const digest = crypto.subtle.digest.bind(crypto.subtle);
+    crypto.subtle.digest = (...args) => new Promise(resolve => {
+      window.finishReferenceHash = () => digest(...args).then(resolve);
+    });
+    const chat = { id: 'c1', title: 'Unicode chat', agent_plugin_id: 'codex',
+      document: { id: 900, uid: 'source-uid', name: 'workspace.md', content, revision: 3,
+        facts: [{ id: 99, highlight: 'Alpha', document_start: 2, document_end: 7 }], annotations: [] },
+      messages: [{ id: 'm1', role: 'user', content: 'Inspect this quote', references: [item] }] };
+    activeEntity = 'chats'; selectedChat = chat; selectedChatId = chat.id;
+    selectedDocument = chat.document; entityPanel.hidden = false; renderChatDetail(chat);
+  }, { content, item });
+  const card = page.locator('.chat-reference-card');
+  await expect(card).toContainText('Checking source link');
+  await card.hover();
+  await expect(page.locator('.is-reference-focus')).toHaveCount(0);
+  await page.evaluate(() => window.finishReferenceHash());
+  await expect(card).toHaveAttribute('data-reference-state', 'current');
+  await expect(page.locator('.is-reference-focus')).toHaveText('Alpha');
+});

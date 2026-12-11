@@ -3777,6 +3777,7 @@
               card.dataset.referenceState = 'current';
               card.setAttribute('aria-disabled', 'false'); card.setAttribute('role', 'button'); card.tabIndex = 0;
               referenceState.textContent = 'Open matching source passage';
+              if (card.matches(':hover') || document.activeElement === card) setReferenceFocus(true);
             } else if (item.state !== 'historical') {
               referenceState.textContent = 'Unverified source link · saved quote';
             }

@@ -7,7 +7,7 @@ async function openWorkingDocument(page) {
   await page.goto('/');
   await page.waitForFunction(() => window.__ARBRELLIS_READY__ === true);
   await page.evaluate(() => {
-    const doc = { id: 900, name: 'Selected source.md', content: 'Alpha evidence. Tail context.',
+    const doc = { id: 900, uid: 'selected-source-uid', name: 'Selected source.md', content: 'Alpha evidence. Tail context.',
       revision: 7, facts: [], annotations: [] };
     const chat = { id: 'snapshot-chat', title: 'Snapshot chat', agent_plugin_id: 'codex',
       document: doc, messages: [] };
@@ -45,7 +45,7 @@ test('annotation submits its selected source revision and exact untrimmed quote'
   const request = page.waitForRequest(request => request.url().endsWith('/api/documents/900/annotations'));
   await page.locator('#annotation-save').click();
   expect((await request).postDataJSON()).toEqual({ note: 'Evidence note', document_start: 5,
-    document_end: 16, document_revision: 7, quote: ' evidence. ' });
+    document_end: 16, document_revision: 7, document_uid: 'selected-source-uid', quote: ' evidence. ' });
   await expect(page.locator('#annotation-status')).toContainText('Source changed');
 });
 
@@ -54,7 +54,7 @@ test('reference tray retains raw selected text and the selected document revisio
   await selectQuote(page, ' evidence. ');
   await page.locator('.chat-reference-action').click();
   expect(await page.evaluate(() => pendingChatReferences)).toEqual([{ document_id: 900,
-    document_revision: 7, document_start: 5, document_end: 16, quote: ' evidence. ' }]);
+    document_revision: 7, document_uid: 'selected-source-uid', document_start: 5, document_end: 16, quote: ' evidence. ' }]);
 });
 
 test('extraction sends the selected source snapshot for commit-time validation', async ({ page }) => {
@@ -65,6 +65,6 @@ test('extraction sends the selected source snapshot for commit-time validation',
   const request = page.waitForRequest(request => request.url().endsWith('/api/integrations'));
   await page.locator('.document-extract-button').click();
   expect((await request).postDataJSON()).toMatchObject({ source: 'Selected source.md',
-    document_id: 900, document_revision: 7, document_start: 0, document_end: 15,
+    document_id: 900, document_revision: 7, document_uid: 'selected-source-uid', document_start: 0, document_end: 15,
     highlight: 'Alpha evidence.', source_segments: [[0, 15]] });
 });

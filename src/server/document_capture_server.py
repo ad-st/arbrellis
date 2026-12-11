@@ -44,11 +44,14 @@ if "--agent-provider" not in sys.argv:
     )
 from workspace_persistence import (
     CURRENT_SCHEMA_VERSION,
+    DatabaseVersionError,
     backup_database_bytes,
     create_portable_archive,
     import_portable_archive,
     migrate_database_location,
     prepare_database_upgrade,
+    reference_state,
+    source_fingerprint,
 )
 
 
@@ -155,6 +158,11 @@ CREATE TABLE IF NOT EXISTS chat_message_references (
     document_end INTEGER NOT NULL,
     quote TEXT NOT NULL,
     ordinal INTEGER NOT NULL,
+    state TEXT NOT NULL DEFAULT 'unverified'
+        CHECK (state IN ('current', 'historical', 'unverified')),
+    source_revision INTEGER,
+    source_fingerprint TEXT,
+    source_uid TEXT,
     FOREIGN KEY (chat_message_id) REFERENCES chat_messages(id) ON DELETE CASCADE,
     FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE,
     CHECK (document_start >= 0 AND document_end > document_start),
@@ -365,9 +373,11 @@ def connect(db_path: Path) -> sqlite3.Connection:
 
 
 def _validate_document_revision(
-    document: sqlite3.Row | dict[str, object], expected_revision: object
+    document: sqlite3.Row | dict[str, object], expected_revision: object, expected_uid: object = None
 ) -> int:
     """Check the source snapshot selected by the caller, never a fresh substitute."""
+    if expected_uid is not None and expected_uid != document["uid"]:
+        raise ValueError("The source identity changed. Refresh the source.")
     revision = int(document["revision"] or 0)
     if expected_revision is None:
         if document["is_workspace"]:
@@ -490,6 +500,12 @@ def initialize_database(db_path: Path) -> Path | None:
         connection.execute("PRAGMA journal_mode = WAL")
         connection.execute("PRAGMA wal_autocheckpoint = 1000")
         connection.execute("BEGIN IMMEDIATE")
+        previous_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+        if previous_version > CURRENT_SCHEMA_VERSION:
+            raise DatabaseVersionError(
+                f"This database uses schema {previous_version}, but this Arbrellis build supports "
+                f"schema {CURRENT_SCHEMA_VERSION}. Install a newer Arbrellis build."
+            )
         _prepare_legacy_schema_dependencies(connection)
         _execute_schema(connection)
         document_columns = {
@@ -563,6 +579,7 @@ def initialize_database(db_path: Path) -> Path | None:
             "CREATE INDEX IF NOT EXISTS citations_chat_lookup ON citations (chat_message_id, id)"
         )
         _migrate_legacy_documents(connection)
+        _migrate_reference_provenance(connection, previous_version)
         for table in (
             "documents",
             "document_annotations",
@@ -583,6 +600,30 @@ def initialize_database(db_path: Path) -> Path | None:
         if integrity != "ok":
             raise RuntimeError(f"Database integrity check failed: {integrity}")
     return backup_path
+
+
+def _migrate_reference_provenance(connection: sqlite3.Connection, previous_version: int) -> None:
+    """Apply schema 2 after the existing legacy schema foundation is ready."""
+    if previous_version >= 2:
+        return
+    columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(chat_message_references)")}
+    if "state" not in columns:
+        connection.execute(
+            "ALTER TABLE chat_message_references ADD COLUMN state TEXT NOT NULL DEFAULT 'unverified' "
+            "CHECK (state IN ('current', 'historical', 'unverified'))"
+        )
+    if "source_revision" not in columns:
+        connection.execute("ALTER TABLE chat_message_references ADD COLUMN source_revision INTEGER")
+    if "source_fingerprint" not in columns:
+        connection.execute("ALTER TABLE chat_message_references ADD COLUMN source_fingerprint TEXT")
+    if "source_uid" not in columns:
+        connection.execute("ALTER TABLE chat_message_references ADD COLUMN source_uid TEXT")
+    # A legacy quote matching today's slice cannot establish which occurrence
+    # the original user selected, or whether the document changed in between.
+    connection.execute(
+        "UPDATE chat_message_references SET state = 'unverified', "
+        "source_revision = NULL, source_fingerprint = NULL, source_uid = NULL"
+    )
 
 
 def _migrate_legacy_documents(connection: sqlite3.Connection) -> None:
@@ -850,34 +891,35 @@ class CaptureStore:
 
     def get_document(self, document_id: int) -> dict:
         with connect(self.db_path) as connection:
-            row = connection.execute(
-                """
-                SELECT id, name, content, recovered, revision, is_workspace, created_at, updated_at
-                FROM documents WHERE id = ?
-                """,
-                (document_id,),
-            ).fetchone()
-            if row is None:
-                raise KeyError(document_id)
-            facts = connection.execute(
-                """
-                SELECT id, label, highlight, document_start, document_end,
-                       source_segments,
-                       integration_state, analysis_state
-                FROM citations WHERE document_id = ? ORDER BY document_start, id
-                """,
-                (document_id,),
-            ).fetchall()
-            annotations = connection.execute(
-                """
-                SELECT id, document_id, document_start, document_end, note,
-                       created_at, updated_at
-                FROM document_annotations
-                WHERE document_id = ?
-                ORDER BY document_start, document_end, id
-                """,
-                (document_id,),
-            ).fetchall()
+            connection.execute("BEGIN")
+            return self._get_document(connection, document_id)
+
+    def _get_document(self, connection: sqlite3.Connection, document_id: int) -> dict:
+        row = connection.execute(
+            """
+            SELECT id, uid, name, content, recovered, revision, is_workspace, created_at, updated_at
+            FROM documents WHERE id = ?
+            """,
+            (document_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(document_id)
+        facts = connection.execute(
+            """
+            SELECT id, label, highlight, document_start, document_end,
+                   source_segments, integration_state, analysis_state
+            FROM citations WHERE document_id = ? ORDER BY document_start, id
+            """,
+            (document_id,),
+        ).fetchall()
+        annotations = connection.execute(
+            """
+            SELECT id, document_id, document_start, document_end, note, created_at, updated_at
+            FROM document_annotations WHERE document_id = ?
+            ORDER BY document_start, document_end, id
+            """,
+            (document_id,),
+        ).fetchall()
         document = dict(row)
         document["facts"] = [self._fact_with_segments(fact) for fact in facts]
         document["annotations"] = [dict(annotation) for annotation in annotations]
@@ -891,16 +933,17 @@ class CaptureStore:
         note: str,
         *,
         expected_revision: int | None = None,
+        expected_uid: str | None = None,
         quote: str | None = None,
     ) -> dict:
         with connect(self.db_path) as connection:
             connection.execute("BEGIN IMMEDIATE")
             document = connection.execute(
-                "SELECT content, revision, is_workspace FROM documents WHERE id = ?", (document_id,)
+                "SELECT uid, content, revision, is_workspace FROM documents WHERE id = ?", (document_id,)
             ).fetchone()
             if document is None:
                 raise KeyError(document_id)
-            _validate_document_revision(document, expected_revision)
+            _validate_document_revision(document, expected_revision, expected_uid)
             content = str(document["content"])
             document_start, document_end = _source_offset(document_start), _source_offset(document_end)
             if quote is None and not document["is_workspace"]:
@@ -985,6 +1028,7 @@ class CaptureStore:
 
     def get_chat(self, chat_id: str) -> dict:
         with connect(self.db_path) as connection:
+            connection.execute("BEGIN")
             thread = connection.execute(
                 """
                 SELECT id, agent_plugin_id, provider_conversation_id, title,
@@ -1004,11 +1048,17 @@ class CaptureStore:
             ).fetchall()
             messages: list[dict] = []
             all_facts: list[dict] = []
+            source_documents: dict[int, dict] = {}
+            source_fingerprints: dict[int, str] = {}
+            workspace_id = thread["workspace_document_id"]
+            if workspace_id:
+                source_documents[int(workspace_id)] = self._get_document(connection, int(workspace_id))
             for message_row in message_rows:
                 message = dict(message_row)
                 references = connection.execute(
                     """
-                    SELECT id, document_id, document_start, document_end, quote, ordinal
+                    SELECT id, document_id, document_start, document_end, quote, ordinal,
+                           state, source_uid, source_revision, source_fingerprint
                     FROM chat_message_references WHERE chat_message_id = ? ORDER BY ordinal
                     """,
                     (message["id"],),
@@ -1033,14 +1083,29 @@ class CaptureStore:
                 ).fetchall()
                 message["facts"] = [self._fact_with_segments(fact) for fact in facts]
                 message["annotations"] = [dict(annotation) for annotation in annotations]
-                message["references"] = [dict(reference) for reference in references]
+                message["references"] = []
+                for reference_row in references:
+                    reference = dict(reference_row)
+                    document_id = int(reference["document_id"])
+                    if document_id not in source_documents:
+                        source = connection.execute(
+                            "SELECT uid, content, revision FROM documents WHERE id = ?", (document_id,)
+                        ).fetchone()
+                        if source is not None:
+                            source_documents[document_id] = dict(source)
+                    source = source_documents.get(document_id)
+                    if reference["state"] == "current" and source is not None and document_id not in source_fingerprints:
+                        source_fingerprints[document_id] = source_fingerprint(source["content"])
+                    reference["state"] = reference_state(
+                        reference, source, fingerprint=source_fingerprints.get(document_id)
+                    )
+                    message["references"].append(reference)
                 all_facts.extend(message["facts"])
                 messages.append(message)
         chat = dict(thread)
         chat["messages"] = messages
         chat["facts"] = all_facts
-        document_id = chat.get("workspace_document_id")
-        chat["document"] = self.get_document(int(document_id)) if document_id else None
+        chat["document"] = source_documents.get(int(workspace_id)) if workspace_id else None
         return chat
 
     def chat_provider_state(self, chat_id: str) -> tuple[str, str | None]:
@@ -1084,6 +1149,7 @@ class CaptureStore:
                 """,
                 (message_id, chat_id, role, content, ordinal),
             )
+            source_fingerprints: dict[int, str] = {}
             for index, reference in enumerate(references or []):
                 document_id = reference.get("document_id")
                 if type(document_id) is not int or document_id < 1:
@@ -1091,22 +1157,28 @@ class CaptureStore:
                 start = _source_offset(reference.get("document_start"))
                 end = _source_offset(reference.get("document_end"))
                 document = connection.execute(
-                    "SELECT content, revision, is_workspace FROM documents WHERE id = ?", (document_id,)
+                    "SELECT uid, content, revision, is_workspace FROM documents WHERE id = ?", (document_id,)
                 ).fetchone()
                 if document is None:
                     raise KeyError(document_id)
+                if "document_uid" in reference and reference["document_uid"] != document["uid"]:
+                    raise ValueError("The reference source identity changed. Refresh the source.")
                 _validate_document_revision(document, reference.get("document_revision"))
                 quote = reference.get("quote")
                 if quote is None and not document["is_workspace"]:
                     quote = str(document["content"])[start:end]
                 _validate_source_quote(str(document["content"]), start, end, quote)
+                if document_id not in source_fingerprints:
+                    source_fingerprints[document_id] = source_fingerprint(str(document["content"]))
                 connection.execute(
                     """
                     INSERT INTO chat_message_references
-                        (chat_message_id, document_id, document_start, document_end, quote, ordinal)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                        (chat_message_id, document_id, document_start, document_end, quote, ordinal,
+                         state, source_uid, source_revision, source_fingerprint)
+                    VALUES (?, ?, ?, ?, ?, ?, 'current', ?, ?, ?)
                     """,
-                    (message_id, document_id, start, end, quote, index),
+                    (message_id, document_id, start, end, quote, index,
+                     document["uid"], document["revision"], source_fingerprints[document_id]),
                 )
             row = connection.execute(
                 "SELECT * FROM chat_messages WHERE id = ?", (message_id,)
@@ -1117,7 +1189,7 @@ class CaptureStore:
         with connect(self.db_path) as connection:
             row = connection.execute(
                 """
-                SELECT documents.id, documents.name, documents.content, documents.revision
+                SELECT documents.id, documents.uid, documents.name, documents.content, documents.revision
                 FROM chat_threads JOIN documents
                   ON documents.id = chat_threads.workspace_document_id
                 WHERE chat_threads.id = ?
@@ -1151,7 +1223,7 @@ class CaptureStore:
             # writer, including other SQLite connections and processes.
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
-                "SELECT content, revision, is_workspace FROM documents WHERE id = ?", (document_id,)
+                "SELECT uid, content, revision, is_workspace FROM documents WHERE id = ?", (document_id,)
             ).fetchone()
             if row is None:
                 raise KeyError(document_id)
@@ -1161,6 +1233,7 @@ class CaptureStore:
             if not commands:
                 return {"applied": 0, "revision": revision}
             content = str(row["content"])
+            original_document = dict(row)
             protected = [
                 (int(item["start"]), int(item["end"]), str(item["kind"]))
                 for item in connection.execute(
@@ -1227,6 +1300,9 @@ class CaptureStore:
                         (json.dumps(shifted), segment_row["id"]),
                     )
             next_revision = revision + 1
+            self._update_document_references(
+                connection, document_id, original_document, normalized, content, next_revision
+            )
             connection.execute(
                 """UPDATE documents SET content = ?, revision = ?, updated_at = CURRENT_TIMESTAMP
                    WHERE id = ?""",
@@ -1239,6 +1315,43 @@ class CaptureStore:
                 (document_id, revision, next_revision, json.dumps(commands)),
             )
         return {"applied": len(normalized), "revision": next_revision}
+
+    def _update_document_references(
+        self, connection: sqlite3.Connection, document_id: int, original: dict,
+        commands: list[dict], content: str, next_revision: int,
+    ) -> None:
+        references = connection.execute(
+            "SELECT * FROM chat_message_references WHERE document_id = ? AND state = 'current'",
+            (document_id,),
+        ).fetchall()
+        if not references:
+            return
+        original_fingerprint = source_fingerprint(original["content"])
+        next_fingerprint = source_fingerprint(content)
+        for row in references:
+            reference = dict(row)
+            state = reference_state(reference, original, fingerprint=original_fingerprint)
+            start, end = reference["document_start"], reference["document_end"]
+            if state == "current":
+                for command in commands:
+                    a, b = command["start"], command["end"]
+                    if (a < b and a < end and b > start) or (a == b and command["text"] and start < a < end):
+                        state = "historical"
+                        break
+            if state != "current":
+                # Freeze the last valid locator/provenance; later matching text
+                # cannot revive a historical or unverified coordination link.
+                connection.execute("UPDATE chat_message_references SET state = ? WHERE id = ?", (state, row["id"]))
+                continue
+            delta = sum(
+                len(command["text"]) - (command["end"] - command["start"])
+                for command in commands if command["end"] <= start
+            )
+            connection.execute(
+                "UPDATE chat_message_references SET document_start = ?, document_end = ?, "
+                "source_revision = ?, source_fingerprint = ? WHERE id = ?",
+                (start + delta, end + delta, next_revision, next_fingerprint, row["id"]),
+            )
 
     def complete_chat_turn(
         self,
@@ -2109,6 +2222,7 @@ class CaptureStore:
         chat_end: int | None = None,
         source_segments: list[list[int]] | None = None,
         expected_revision: int | None = None,
+        expected_uid: str | None = None,
     ) -> int:
         with connect(self.db_path) as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -2116,11 +2230,11 @@ class CaptureStore:
                 raise ValueError("A fact cannot belong to both a document and a chat.")
             if document_id is not None:
                 document = connection.execute(
-                    "SELECT content, revision, is_workspace FROM documents WHERE id = ?", (document_id,)
+                    "SELECT uid, content, revision, is_workspace FROM documents WHERE id = ?", (document_id,)
                 ).fetchone()
                 if document is None:
                     raise KeyError(document_id)
-                _validate_document_revision(document, expected_revision)
+                _validate_document_revision(document, expected_revision, expected_uid)
                 content = str(document["content"])
                 start, end = document_start, document_end
             elif chat_message_id is not None:
@@ -2566,6 +2680,8 @@ class CaptureApplication:
                 or reference["document_id"] != workspace["id"]
             ):
                 raise ValueError("Chat references must point into this chat's working document.")
+            if not reference.get("document_uid") or reference["document_uid"] != workspace["uid"]:
+                raise ValueError("The reference source identity changed. Refresh the source.")
             if reference.get("document_revision") != workspace["revision"]:
                 raise ValueError("The referenced working document changed. Refresh the source.")
         plugin_id, conversation_id = self.store.chat_provider_state(chat_id)
@@ -2735,19 +2851,19 @@ USER MESSAGE:
 
     def _document_selection(
         self, payload: dict, highlight: str
-    ) -> tuple[int | None, int | None, int | None, list[list[int]] | None, int | None]:
+    ) -> tuple[int | None, int | None, int | None, list[list[int]] | None, int | None, str | None]:
         raw_document_id = payload.get("document_id")
         if raw_document_id is None:
-            return None, None, None, None, None
+            return None, None, None, None, None, None
         if type(raw_document_id) is not int or raw_document_id < 1:
             raise ValueError("Invalid document ID.")
         document_id = raw_document_id
         document = self.store.get_document(document_id)
-        document_revision = _validate_document_revision(document, payload.get("document_revision"))
+        document_revision = _validate_document_revision(document, payload.get("document_revision"), payload.get("document_uid"))
         content = str(document["content"])
         segments = self._source_segments(payload.get("source_segments"), content, highlight)
         if segments:
-            return document_id, segments[0][0], segments[-1][1], segments, document_revision
+            return document_id, segments[0][0], segments[-1][1], segments, document_revision, document["uid"]
         if "document_start" not in payload or "document_end" not in payload:
             if document["is_workspace"]:
                 raise ValueError("Working document selections need explicit source offsets or segments.")
@@ -2763,7 +2879,7 @@ USER MESSAGE:
             raise ValueError("Invalid document selection range.")
         if content[start:end] != highlight:
             raise ValueError("The selected text no longer matches the stored document.")
-        return document_id, start, end, None, document_revision
+        return document_id, start, end, None, document_revision, document["uid"]
 
     def _chat_selection(
         self, payload: dict, highlight: str
@@ -2832,7 +2948,7 @@ USER MESSAGE:
             raise ValueError("Select some text first.")
         if len(highlight) > MAX_TEXT_LENGTH or len(context) > MAX_TEXT_LENGTH:
             raise ValueError(f"Text must be shorter than {MAX_TEXT_LENGTH:,} characters.")
-        document_id, document_start, document_end, document_segments, document_revision = self._document_selection(
+        document_id, document_start, document_end, document_segments, document_revision, document_uid = self._document_selection(
             payload, highlight
         )
         chat_message_id, chat_start, chat_end, chat_segments = self._chat_selection(payload, highlight)
@@ -2862,6 +2978,7 @@ USER MESSAGE:
                 chat_end=chat_end,
                 source_segments=document_segments or chat_segments,
                 expected_revision=document_revision,
+                expected_uid=document_uid,
             )
             caption_targets = self.store.caption_targets(analysis.label)
             caption_model = "t5gemma" if self.models.t5_enabled else "qwen"
@@ -3578,11 +3695,15 @@ def make_handler(
                     note = str(payload.get("note", "")).strip()
                     if not note or len(note) > 20_000:
                         raise ValueError("Annotation must contain between 1 and 20,000 characters.")
+                    quote = payload.get("quote")
+                    if not isinstance(quote, str):
+                        raise ValueError("An annotation needs its exact selected quote. Refresh the source.")
                     self.send_json(
                         application.store.add_document_annotation(
                             document_id, start, end, note,
                             expected_revision=payload.get("document_revision"),
-                            quote=payload.get("quote"),
+                            expected_uid=payload.get("document_uid"),
+                            quote=quote,
                         ),
                         HTTPStatus.CREATED,
                     )

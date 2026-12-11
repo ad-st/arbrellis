@@ -15,9 +15,9 @@ from pathlib import Path
 from typing import Any, Iterable
 
 
-CURRENT_SCHEMA_VERSION = 1
+CURRENT_SCHEMA_VERSION = 2
 PORTABLE_FORMAT = "arbrellis-workspace"
-PORTABLE_FORMAT_VERSION = 1
+PORTABLE_FORMAT_VERSION = 2
 MAX_ARCHIVE_BYTES = 250 * 1024 * 1024
 
 
@@ -27,6 +27,40 @@ class DatabaseVersionError(RuntimeError):
 
 class ArchiveError(ValueError):
     """Raised when a portable archive is invalid or unsupported."""
+
+
+def source_fingerprint(content: str) -> str:
+    """Identify the exact stored source text, without Unicode normalization."""
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def reference_state(
+    reference: dict[str, Any], document: dict[str, Any] | None, *, fingerprint: str | None = None
+) -> str:
+    """Expose live navigation only for explicitly tracked, matching provenance."""
+    state = reference.get("state", "unverified")
+    if state != "current":
+        return state if state in {"historical", "unverified"} else "unverified"
+    if document is None:
+        return "unverified"
+    content = document.get("content")
+    start, end = reference.get("document_start"), reference.get("document_end")
+    revision = reference.get("source_revision")
+    if (
+        not isinstance(content, str)
+        or type(start) is not int or type(end) is not int
+        or start < 0 or end <= start or end > len(content)
+        or type(revision) is not int
+        or revision != document.get("revision", 0)
+        or reference.get("source_uid") != document.get("uid")
+        or not reference.get("source_uid")
+        or reference.get("source_fingerprint") != (fingerprint if fingerprint is not None else source_fingerprint(content))
+        or content[start:end] != reference.get("quote")
+        or (reference.get("document_uid") is not None
+            and reference["document_uid"] != document.get("uid"))
+    ):
+        return "unverified"
+    return "current"
 
 
 def _connect(path: Path) -> sqlite3.Connection:
@@ -127,15 +161,28 @@ def create_portable_archive(db_path: Path) -> bytes:
     with _connect(db_path) as connection:
         connection.execute("BEGIN")
         documents = _rows(connection, "SELECT * FROM documents ORDER BY id")
+        documents_by_id = {int(row["id"]): row for row in documents}
         document_text = {int(row["id"]): str(row["content"]) for row in documents}
         facts = _rows(connection, "SELECT * FROM citations ORDER BY id")
         document_annotations = _rows(connection, "SELECT * FROM document_annotations ORDER BY id")
         chat_annotations = _rows(connection, "SELECT * FROM chat_annotations ORDER BY id")
         references = _rows(connection, "SELECT * FROM chat_message_references ORDER BY id")
+        fingerprints = {
+            document_id: source_fingerprint(str(documents_by_id[document_id]["content"]))
+            for document_id in {int(row["document_id"]) for row in references if row["state"] == "current"}
+            if document_id in documents_by_id
+        }
         messages = _rows(connection, "SELECT * FROM chat_messages ORDER BY chat_id, ordinal")
         _add_text_anchors(facts, document_text, start_key="document_start", end_key="document_end", document_key="document_id")
         _add_text_anchors(document_annotations, document_text, start_key="document_start", end_key="document_end", document_key="document_id")
-        _add_text_anchors(references, document_text, start_key="document_start", end_key="document_end", document_key="document_id")
+        for reference in references:
+            document = documents_by_id.get(int(reference["document_id"]))
+            reference["state"] = reference_state(reference, document, fingerprint=fingerprints.get(int(reference["document_id"])))
+            # A historical/unverified quote is still a saved snapshot. Its old
+            # offsets must never manufacture an anchor from unrelated live text.
+            reference["text_anchor"] = {"exact": reference["quote"]}
+            if reference["state"] == "current":
+                _add_text_anchors([reference], document_text, start_key="document_start", end_key="document_end", document_key="document_id")
         message_text = {str(row["id"]): str(row["content"]) for row in messages}
         for record in chat_annotations:
             content = message_text.get(str(record.get("chat_message_id")))
@@ -220,8 +267,13 @@ def _read_archive(data: bytes) -> tuple[dict[str, Any], dict[str, list[dict[str,
                 raise ArchiveError("Expanded archive is too large.")
             manifest = json.loads(archive.read("manifest.json"))
             checksums = json.loads(archive.read("checksums.json"))
-            if manifest.get("format") != PORTABLE_FORMAT or manifest.get("format_version") != PORTABLE_FORMAT_VERSION:
+            if (manifest.get("format") != PORTABLE_FORMAT
+                or type(manifest.get("format_version")) is not int
+                or manifest["format_version"] not in {1, PORTABLE_FORMAT_VERSION}):
                 raise ArchiveError("Unsupported Arbrellis archive format.")
+            if (type(manifest.get("schema_version")) is not int
+                or manifest["schema_version"] > CURRENT_SCHEMA_VERSION):
+                raise ArchiveError("Unsupported Arbrellis archive schema.")
             result: dict[str, list[dict[str, Any]]] = {}
             for name in sorted(expected - {"manifest.json", "checksums.json"}):
                 body = archive.read(name)
@@ -277,14 +329,27 @@ def import_portable_archive(db_path: Path, data: bytes, mode: str = "merge") -> 
                     connection.execute(f"DELETE FROM {table}")
 
             document_map: dict[int, int] = {}
+            incoming_documents: dict[int, dict[str, Any]] = {}
+            conflicting_documents: set[int] = set()
+            incoming_fingerprints: dict[int, str] = {}
+            retained_fingerprints: dict[int, str] = {}
+            retained_documents: dict[int, dict[str, Any]] = {}
             for record in files["documents.jsonl"]:
                 old_id = int(record["id"])
+                incoming_documents[old_id] = record
                 existing = _existing_id(connection, "documents", "uid", record["uid"])
                 if existing is not None:
                     document_map[old_id] = int(existing)
+                    retained = dict(connection.execute(
+                        "SELECT uid, content, revision FROM documents WHERE id = ?", (existing,)
+                    ).fetchone())
+                    retained_documents[int(existing)] = retained
+                    if retained["content"] != record["content"] or retained["revision"] != record.get("revision", 0):
+                        conflicting_documents.add(old_id)
                     skipped += 1
                 else:
                     document_map[old_id] = _insert(connection, "documents", record)
+                    retained_documents[document_map[old_id]] = record
                     imported["documents"] += 1
 
             chats = files["chats.jsonl"]
@@ -339,11 +404,35 @@ def import_portable_archive(db_path: Path, data: bytes, mode: str = "merge") -> 
                     skipped += 1
                     continue
                 record = dict(record)
-                record["document_id"] = document_map.get(record.get("document_id"))
+                old_document_id = record.get("document_id")
+                record["document_id"] = document_map.get(old_document_id)
+                if manifest["format_version"] == 1:
+                    # V1 contains no evidence of whether its offsets ever
+                    # tracked the original quote through working-document edits.
+                    record.update(state="unverified", source_uid=None, source_revision=None, source_fingerprint=None)
+                elif record.get("state") == "current":
+                    incoming = incoming_documents.get(old_document_id)
+                    retained = retained_documents.get(record["document_id"])
+                    if incoming is not None and old_document_id not in incoming_fingerprints:
+                        incoming_fingerprints[old_document_id] = source_fingerprint(str(incoming["content"]))
+                    if retained is not None and record["document_id"] not in retained_fingerprints:
+                        retained_fingerprints[record["document_id"]] = source_fingerprint(str(retained["content"]))
+                    if (
+                        not record.get("document_uid")
+                        or old_document_id in conflicting_documents
+                        or reference_state(record, incoming, fingerprint=incoming_fingerprints.get(old_document_id)) != "current"
+                        or reference_state(record, retained,
+                                           fingerprint=retained_fingerprints.get(record["document_id"])) != "current"
+                    ):
+                        record["state"] = "unverified"
+                elif record.get("state") not in {"historical", "unverified"}:
+                    record["state"] = "unverified"
                 if record["document_id"] and connection.execute(
                     "SELECT 1 FROM chat_messages WHERE id = ?", (record.get("chat_message_id"),)
                 ).fetchone():
                     _insert(connection, "chat_message_references", record)
+                else:
+                    raise ArchiveError("A saved chat reference is missing its source or message.")
 
             for record in files["positions.jsonl"]:
                 citation_id = fact_map.get(record.get("citation_id"))

@@ -1,4 +1,6 @@
 const { test, expect } = require('@playwright/test');
+const { createHash } = require('node:crypto');
+const fingerprint = source => createHash('sha256').update(source, 'utf8').digest('hex');
 
 async function openWorkspace(page) {
   await page.route('**/api/model-setup', route => route.fulfill({
@@ -128,18 +130,20 @@ test('HTML entities and formatted spans map to exact immutable source text', asy
 test('working-document references and existing message metadata keep canonical ranges', async ({ page }) => {
   await openWorkspace(page);
   const content = '😀 Alpha tail', start = 2, end = 7;
-  const message = { id: 'm1', role: 'user', content, references: [{ document_start: start,
-    document_end: end, quote: 'Alpha' }], facts: [{ id: 903, highlight: 'Alpha', chat_start: start,
+  const message = { id: 'm1', role: 'user', content, references: [{ document_id: 900, document_start: start,
+    document_end: end, quote: 'Alpha', state: 'current', source_uid: 'source-uid', source_revision: 3,
+    source_fingerprint: fingerprint(content) }], facts: [{ id: 903, highlight: 'Alpha', chat_start: start,
     chat_end: end, source_segments: [[start, end]] }], annotations: [{ id: 904, note: 'Message note',
     message_start: start, message_end: end }] };
   const chat = { id: 'c1', title: 'Unicode chat', agent_plugin_id: 'codex', messages: [message],
-    document: { id: 900, name: 'workspace.md', content, revision: 3, facts: [], annotations: [] } };
+    document: { id: 900, uid: 'source-uid', name: 'workspace.md', content, revision: 3, facts: [], annotations: [] } };
   await page.evaluate(chat => {
     activeEntity = 'chats'; selectedChat = chat; selectedChatId = chat.id;
     selectedDocument = chat.document; entityPanel.hidden = false; renderChatDetail(chat);
   }, chat);
   await expect(page.locator('.chat-message-content .document-fact-extract')).toHaveText('Alpha');
   await expect(page.locator('.chat-message-content .document-annotation')).toHaveText('Alpha');
+  await expect(page.locator('.chat-reference-card')).toHaveAttribute('data-reference-state', 'current');
   await page.locator('.chat-reference-card').hover();
   expect(await page.locator('.chat-document-preview .is-reference-focus').count()).toBeGreaterThan(0);
   const selected = await selectText(page, 'Alpha');
@@ -188,4 +192,69 @@ test('mismatching historical fact ranges do not highlight another source occurre
     ] });
   await expect(page.locator('.document-fact-extract')).toHaveCount(0);
   expect(await page.evaluate(() => selectedDocument.content)).toBe(content);
+});
+
+for (const [name, overrides] of [
+  ['historical snapshot', { state: 'historical' }],
+  ['unverified snapshot', { state: 'unverified' }],
+  ['legacy missing proof', { state: undefined, source_uid: undefined, source_fingerprint: undefined }],
+  ['changed source identity', { source_uid: 'different-source' }],
+  ['changed numeric owner', { document_id: 999 }],
+  ['stale revision', { source_revision: 1 }],
+  ['wrong fingerprint', { source_fingerprint: '0'.repeat(64) }],
+  ['mismatching quote', { quote: 'Omega' }],
+  ['invalid source range', { document_start: 100, document_end: 105 }],
+]) {
+  test(`saved reference fails closed for ${name}`, async ({ page }) => {
+    await openWorkspace(page);
+    const content = '😀 Alpha tail';
+    const item = { document_id: 900, document_start: 2, document_end: 7, quote: 'Alpha',
+      state: 'current', source_uid: 'source-uid', source_revision: 3,
+      source_fingerprint: fingerprint(content), ...overrides };
+    await page.evaluate(({ content, item }) => {
+      const chat = { id: 'c1', title: 'Unicode chat', agent_plugin_id: 'codex',
+        document: { id: 900, uid: 'source-uid', name: 'workspace.md', content, revision: 3,
+          facts: [], annotations: [] },
+        messages: [{ id: 'm1', role: 'user', content: 'Inspect this quote', references: [item] }] };
+      activeEntity = 'chats'; selectedChat = chat; selectedChatId = chat.id;
+      selectedDocument = chat.document; entityPanel.hidden = false; renderChatDetail(chat);
+      window.referenceJumps = [];
+      Element.prototype.scrollIntoView = function () { window.referenceJumps.push(this.textContent); };
+    }, { content, item });
+    const card = page.locator('.chat-reference-card');
+    await expect(card).toContainText(item.quote);
+    await expect(card).toContainText(name === 'historical snapshot' ? 'Historical reference' : 'Unverified source link');
+    await expect(card).toHaveAttribute('aria-disabled', 'true');
+    await card.hover();
+    await card.click();
+    await expect(page.locator('.is-reference-focus')).toHaveCount(0);
+    expect(await page.evaluate(() => window.referenceJumps)).toEqual([]);
+    expect(await card.getAttribute('tabindex')).toBeNull();
+  });
+}
+
+test('a verified current reference supports keyboard navigation to its canonical source range', async ({ page }) => {
+  await openWorkspace(page);
+  const content = 'Prefix 👩‍🔬 Alpha tail';
+  const start = pointsBefore(content, 'Alpha'), end = start + 5;
+  const item = { document_id: 900, document_start: start, document_end: end, quote: 'Alpha',
+    state: 'current', source_uid: 'source-uid', source_revision: 4, source_fingerprint: fingerprint(content) };
+  await page.evaluate(({ content, item }) => {
+    const chat = { id: 'c1', title: 'Unicode chat', agent_plugin_id: 'codex',
+      document: { id: 900, uid: 'source-uid', name: 'workspace.md', content, revision: 4,
+        facts: [{ id: 99, highlight: 'Alpha', document_start: item.document_start,
+          document_end: item.document_end }], annotations: [] },
+      messages: [{ id: 'm1', role: 'user', content: 'Inspect this quote', references: [item] }] };
+    activeEntity = 'chats'; selectedChat = chat; selectedChatId = chat.id;
+    selectedDocument = chat.document; entityPanel.hidden = false; renderChatDetail(chat);
+    window.referenceJumps = [];
+    Element.prototype.scrollIntoView = function () { window.referenceJumps.push(this.textContent); };
+  }, { content, item });
+  const card = page.locator('.chat-reference-card');
+  await expect(card).toHaveAttribute('data-reference-state', 'current');
+  await expect(card).toHaveAttribute('aria-disabled', 'false');
+  await card.focus();
+  await expect(page.locator('.is-reference-focus')).toHaveText('Alpha');
+  await card.press('Enter');
+  expect(await page.evaluate(() => window.referenceJumps)).toEqual(['Alpha']);
 });

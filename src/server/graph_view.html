@@ -828,6 +828,9 @@
     .chat-reference-tray { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 12px; }
     .chat-reference-chip { max-width: 100%; padding: 5px 8px; border: 1px solid rgba(185, 163, 255, .28); border-radius: 7px; color: #cfc1ff; background: rgba(185, 163, 255, .07); font-size: 8px; }
     .chat-reference-card { margin: 0 0 8px; padding: 7px 9px; border-left: 2px solid #b9a3ff; border-radius: 0 7px 7px 0; color: #bfb5dd; background: rgba(185, 163, 255, .06); font-size: 9px; line-height: 1.45; }
+    .chat-reference-state { display: block; margin-bottom: 3px; font-size: 8px; color: #9389ad; }
+    .chat-reference-card[data-reference-state="current"] { cursor: pointer; }
+    .chat-reference-card:focus-visible { outline: 2px solid #b9a3ff; outline-offset: 2px; }
     .document-source-fragment.is-reference-focus { border-radius: 3px; background: rgba(185, 163, 255, .2); box-shadow: 0 0 0 1px rgba(185, 163, 255, .55); }
     @media (max-width: 780px) { .chat-workspace { grid-template-columns: 1fr; grid-template-rows: minmax(280px, 1fr) minmax(300px, 1fr); } .chat-document-pane { border-right: 0; border-bottom: 1px solid rgba(143, 190, 168, .15); } }
     .entity-panel[data-width-tier="1"] .chat-workspace { grid-template-columns: 1fr; grid-template-rows: minmax(280px, 1fr) minmax(300px, 1fr); }
@@ -2730,6 +2733,37 @@
       return range ? source.slice(range.start, range.end) : '';
     }
 
+    const sourceFingerprints = new Map();
+    function sourceFingerprint(source) {
+      if (sourceFingerprints.has(source)) return sourceFingerprints.get(source);
+      const fingerprint = (async () => {
+        if (!globalThis.crypto?.subtle) return null;
+        try {
+          const bytes = new TextEncoder().encode(source);
+          const digest = await crypto.subtle.digest('SHA-256', bytes);
+          return [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
+        } catch { return null; }
+      })();
+      sourceFingerprints.set(source, fingerprint);
+      if (sourceFingerprints.size > 4) sourceFingerprints.delete(sourceFingerprints.keys().next().value);
+      return fingerprint;
+    }
+
+    async function referenceSourceRange(reference, doc) {
+      if (reference.state !== 'current' || !doc
+        || typeof doc.content !== 'string'
+        || reference.document_id !== doc.id
+        || typeof reference.source_uid !== 'string' || !reference.source_uid
+        || reference.source_uid !== doc.uid
+        || !Number.isInteger(reference.source_revision) || reference.source_revision !== doc.revision
+        || typeof reference.source_fingerprint !== 'string' || !/^[a-f0-9]{64}$/i.test(reference.source_fingerprint)
+        || typeof reference.quote !== 'string' || !reference.quote) return null;
+      const range = sourceRangeToDom(doc.content, reference.document_start, reference.document_end);
+      if (!range || sourceRangeText(doc.content, reference.document_start, reference.document_end) !== reference.quote) return null;
+      const fingerprint = await sourceFingerprint(doc.content);
+      return fingerprint && fingerprint === reference.source_fingerprint.toLowerCase() ? range : null;
+    }
+
     function documentFactRanges(doc) {
       const ranges = [];
       for (const fact of doc.facts || []) {
@@ -3716,15 +3750,37 @@
         const content = document.createElement('div'); content.className = 'chat-message-content';
         content.dataset.messageId = message.id;
         (message.references || []).forEach(item => {
-          const card = document.createElement('div'); card.className = 'chat-reference-card'; card.textContent = item.quote;
-          const viewRange = sourceRangeToDom(chat.document?.content || '', item.document_start, item.document_end);
+          const card = document.createElement('div'); card.className = 'chat-reference-card';
+          const referenceState = document.createElement('span'); referenceState.className = 'chat-reference-state';
+          referenceState.textContent = item.state === 'historical'
+            ? 'Historical reference · saved quote'
+            : item.state === 'current' ? 'Checking source link…' : 'Unverified source link · saved quote';
+          card.dataset.referenceState = item.state === 'historical' ? 'historical' : 'unverified';
+          card.setAttribute('aria-disabled', 'true');
+          card.append(referenceState, document.createTextNode(item.quote || ''));
+          let viewRange = null;
           const setReferenceFocus = enabled => preview.querySelectorAll('.document-source-fragment').forEach(fragment => {
             const overlaps = viewRange && Number(fragment.dataset.sourceStart) < viewRange.end && Number(fragment.dataset.sourceEnd) > viewRange.start;
             if (overlaps) fragment.classList.toggle('is-reference-focus', enabled);
           });
           card.addEventListener('mouseenter', () => setReferenceFocus(true));
           card.addEventListener('mouseleave', () => setReferenceFocus(false));
-          card.addEventListener('click', () => { if (!viewRange) return; const target = [...preview.querySelectorAll('.document-source-fragment')].find(fragment => Number(fragment.dataset.sourceStart) <= viewRange.start && Number(fragment.dataset.sourceEnd) > viewRange.start); target?.scrollIntoView({ block: 'center', behavior: 'smooth' }); });
+          card.addEventListener('focus', () => setReferenceFocus(true));
+          card.addEventListener('blur', () => setReferenceFocus(false));
+          const openReference = () => { if (!viewRange) return; const target = [...preview.querySelectorAll('.document-source-fragment')].find(fragment => Number(fragment.dataset.sourceStart) <= viewRange.start && Number(fragment.dataset.sourceEnd) > viewRange.start); target?.scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' }); };
+          card.addEventListener('click', openReference);
+          card.addEventListener('keydown', event => { if (viewRange && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); openReference(); } });
+          referenceSourceRange(item, chat.document).then(range => {
+            if (!card.isConnected) return;
+            viewRange = range;
+            if (range) {
+              card.dataset.referenceState = 'current';
+              card.setAttribute('aria-disabled', 'false'); card.setAttribute('role', 'button'); card.tabIndex = 0;
+              referenceState.textContent = 'Open matching source passage';
+            } else if (item.state !== 'historical') {
+              referenceState.textContent = 'Unverified source link · saved quote';
+            }
+          });
           content.append(card);
         });
         const body = document.createElement('div'); renderDocumentContent(body, chatMessageDocument(message)); content.append(...body.childNodes);

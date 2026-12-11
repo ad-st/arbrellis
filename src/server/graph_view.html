@@ -3109,6 +3109,9 @@
       const lineEnd = nextBreak < 0 ? selectedDocument.content.length : nextBreak;
       documentSelection = {
         highlight,
+        document_id: Number(selectedDocument.id),
+        document_revision: Number(selectedDocument.revision),
+        source: selectedDocument.name,
         context: selectedDocument.content.slice(lineStart, lineEnd).trim(),
         document_start: low,
         document_end: high,
@@ -3188,7 +3191,7 @@
       if (!selectedDocument && !selectedChat) return;
       const note = annotationText.value.trim();
       if (!note) { annotationText.focus(); return; }
-      const documentId = Number(selectedDocument?.id);
+      const documentId = Number(annotationSelection?.document_id ?? selectedDocument?.id);
       const sourceKind = annotationSourceKind;
       const controls = [...annotationForm.elements];
       controls.forEach(control => { control.disabled = true; });
@@ -3210,6 +3213,8 @@
               note,
               document_start: annotationSelection?.document_start,
               document_end: annotationSelection?.document_end,
+              document_revision: annotationSelection?.document_revision,
+              quote: annotationSelection?.highlight,
             };
         const response = await fetch(path, {
           method: editing ? 'PATCH' : 'POST',
@@ -3406,10 +3411,11 @@
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            source: selectedDocument.name,
+            source: selection.source,
             highlight: selection.integration_highlight,
             context: selection.context,
-            document_id: selectedDocument.id,
+            document_id: selection.document_id,
+            document_revision: selection.document_revision,
             document_start: selection.document_start,
             document_end: selection.document_end,
             source_segments: selection.source_segments,
@@ -3622,7 +3628,7 @@
       [reference, annotate, extract].forEach(button => button.addEventListener('mousedown', event => event.preventDefault()));
       reference.addEventListener('click', () => {
         if (!documentSelection || !chat.document) return;
-        const item = { document_id: Number(chat.document.id), document_start: documentSelection.document_start, document_end: documentSelection.document_end, quote: documentSelection.highlight.trim() };
+        const item = { document_id: documentSelection.document_id, document_revision: documentSelection.document_revision, document_start: documentSelection.document_start, document_end: documentSelection.document_end, quote: documentSelection.highlight };
         if (!pendingChatReferences.some(existing => existing.document_start === item.document_start && existing.document_end === item.document_end)) pendingChatReferences.push(item);
         window.getSelection()?.removeAllRanges(); documentSelection = null; renderChatDetail(chat);
       });

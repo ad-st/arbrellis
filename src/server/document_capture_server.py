@@ -364,6 +364,57 @@ def connect(db_path: Path) -> sqlite3.Connection:
     return connection
 
 
+def _validate_document_revision(
+    document: sqlite3.Row | dict[str, object], expected_revision: object
+) -> int:
+    """Check the source snapshot selected by the caller, never a fresh substitute."""
+    revision = int(document["revision"] or 0)
+    if expected_revision is None:
+        if document["is_workspace"]:
+            raise ValueError("A working document selection needs its document_revision. Refresh the source.")
+    elif type(expected_revision) is not int or expected_revision < 0:
+        raise ValueError("document_revision must be a non-negative integer.")
+    elif expected_revision != revision:
+        raise ValueError(f"Document changed: expected revision {expected_revision}, found {revision}. Refresh the source.")
+    return revision
+
+
+def _validated_source_segments(
+    raw_segments: object, content: str, highlight: str
+) -> list[list[int]] | None:
+    if raw_segments is None:
+        return None
+    if not isinstance(raw_segments, list) or not raw_segments or len(raw_segments) > 256:
+        raise ValueError("Invalid source segments.")
+    segments: list[list[int]] = []
+    previous_end = -1
+    for raw in raw_segments:
+        if not isinstance(raw, list) or len(raw) != 2:
+            raise ValueError("Invalid source segment.")
+        start, end = _source_offset(raw[0]), _source_offset(raw[1])
+        if start < 0 or end <= start or end > len(content) or start < previous_end:
+            raise ValueError("Invalid source segment range.")
+        segments.append([start, end])
+        previous_end = end
+    selected = "\n\n".join(content[start:end].strip() for start, end in segments).strip()
+    if selected != highlight:
+        raise ValueError("The selected text no longer matches its source segments.")
+    return segments
+
+
+def _source_offset(value: object) -> int:
+    if type(value) is not int:
+        raise ValueError("Source offsets must be integers.")
+    return value
+
+
+def _validate_source_quote(content: str, start: object, end: object, quote: object) -> None:
+    if type(start) is not int or type(end) is not int or start < 0 or end <= start or end > len(content):
+        raise ValueError("Invalid source selection range.")
+    if not isinstance(quote, str) or content[start:end] != quote:
+        raise ValueError("The selected quote no longer matches its source. Refresh the source.")
+
+
 def _ensure_uid_column(connection: sqlite3.Connection, table: str) -> None:
     columns = {str(row["name"]) for row in connection.execute(f"PRAGMA table_info({table})")}
     if "uid" not in columns:
@@ -801,7 +852,7 @@ class CaptureStore:
         with connect(self.db_path) as connection:
             row = connection.execute(
                 """
-                SELECT id, name, content, recovered, revision, created_at, updated_at
+                SELECT id, name, content, recovered, revision, is_workspace, created_at, updated_at
                 FROM documents WHERE id = ?
                 """,
                 (document_id,),
@@ -838,16 +889,23 @@ class CaptureStore:
         document_start: int,
         document_end: int,
         note: str,
+        *,
+        expected_revision: int | None = None,
+        quote: str | None = None,
     ) -> dict:
         with connect(self.db_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
             document = connection.execute(
-                "SELECT content FROM documents WHERE id = ?", (document_id,)
+                "SELECT content, revision, is_workspace FROM documents WHERE id = ?", (document_id,)
             ).fetchone()
             if document is None:
                 raise KeyError(document_id)
+            _validate_document_revision(document, expected_revision)
             content = str(document["content"])
-            if document_start < 0 or document_end <= document_start or document_end > len(content):
-                raise ValueError("Invalid annotation range.")
+            document_start, document_end = _source_offset(document_start), _source_offset(document_end)
+            if quote is None and not document["is_workspace"]:
+                quote = content[document_start:document_end]
+            _validate_source_quote(content, document_start, document_end, quote)
             overlap = connection.execute(
                 """
                 SELECT 1 FROM document_annotations
@@ -1001,8 +1059,13 @@ class CaptureStore:
     def add_chat_message(
         self, chat_id: str, role: str, content: str, references: list[dict] | None = None
     ) -> dict:
+        if references is not None and (
+            not isinstance(references, list) or any(not isinstance(reference, dict) for reference in references)
+        ):
+            raise ValueError("Chat references must be a list of reference objects.")
         message_id = uuid.uuid4().hex
         with connect(self.db_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
             exists = connection.execute(
                 "SELECT 1 FROM chat_threads WHERE id = ?", (chat_id,)
             ).fetchone()
@@ -1022,15 +1085,21 @@ class CaptureStore:
                 (message_id, chat_id, role, content, ordinal),
             )
             for index, reference in enumerate(references or []):
-                document_id = int(reference["document_id"])
-                start = int(reference["document_start"])
-                end = int(reference["document_end"])
+                document_id = reference.get("document_id")
+                if type(document_id) is not int or document_id < 1:
+                    raise ValueError("Invalid reference document ID.")
+                start = _source_offset(reference.get("document_start"))
+                end = _source_offset(reference.get("document_end"))
                 document = connection.execute(
-                    "SELECT content FROM documents WHERE id = ?", (document_id,)
+                    "SELECT content, revision, is_workspace FROM documents WHERE id = ?", (document_id,)
                 ).fetchone()
-                if document is None or start < 0 or end <= start or end > len(document["content"]):
-                    raise ValueError("A document reference is no longer valid.")
-                quote = str(document["content"])[start:end]
+                if document is None:
+                    raise KeyError(document_id)
+                _validate_document_revision(document, reference.get("document_revision"))
+                quote = reference.get("quote")
+                if quote is None and not document["is_workspace"]:
+                    quote = str(document["content"])[start:end]
+                _validate_source_quote(str(document["content"]), start, end, quote)
                 connection.execute(
                     """
                     INSERT INTO chat_message_references
@@ -1075,17 +1144,22 @@ class CaptureStore:
     def apply_document_commands(
         self, document_id: int, expected_revision: int, commands: list[dict]
     ) -> dict:
-        if not commands:
-            return {"applied": 0, "revision": expected_revision}
+        if not isinstance(commands, list) or any(not isinstance(command, dict) for command in commands):
+            raise ValueError("Document commands must be a list of command objects.")
         with connect(self.db_path) as connection:
+            # Serialize revision/protection reads with every source-protection
+            # writer, including other SQLite connections and processes.
+            connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
-                "SELECT content, revision FROM documents WHERE id = ?", (document_id,)
+                "SELECT content, revision, is_workspace FROM documents WHERE id = ?", (document_id,)
             ).fetchone()
             if row is None:
                 raise KeyError(document_id)
-            revision = int(row["revision"] or 0)
-            if revision != expected_revision:
-                raise ValueError(f"Document changed: expected revision {expected_revision}, found {revision}.")
+            if not row["is_workspace"]:
+                raise ValueError("Imported documents are read-only; commands require a chat working document.")
+            revision = _validate_document_revision(row, expected_revision)
+            if not commands:
+                return {"applied": 0, "revision": revision}
             content = str(row["content"])
             protected = [
                 (int(item["start"]), int(item["end"]), str(item["kind"]))
@@ -1104,9 +1178,9 @@ class CaptureStore:
             for command in commands:
                 operation = str(command.get("op", ""))
                 if operation == "insert":
-                    start = end = int(command.get("at", -1))
+                    start = end = _source_offset(command.get("at", -1))
                 elif operation in {"replace", "delete"}:
-                    start, end = int(command.get("start", -1)), int(command.get("end", -1))
+                    start, end = _source_offset(command.get("start", -1)), _source_offset(command.get("end", -1))
                 else:
                     raise ValueError(f"Unsupported document command: {operation or 'missing op'}.")
                 text = "" if operation == "delete" else str(command.get("text", ""))
@@ -1197,12 +1271,14 @@ class CaptureStore:
         self, chat_message_id: str, message_start: int, message_end: int, note: str
     ) -> dict:
         with connect(self.db_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
             message = connection.execute(
                 "SELECT content FROM chat_messages WHERE id = ?", (chat_message_id,)
             ).fetchone()
             if message is None:
                 raise KeyError(chat_message_id)
             content = str(message["content"])
+            message_start, message_end = _source_offset(message_start), _source_offset(message_end)
             if message_start < 0 or message_end <= message_start or message_end > len(content):
                 raise ValueError("Invalid annotation range.")
             overlap = connection.execute(
@@ -2032,8 +2108,41 @@ class CaptureStore:
         chat_start: int | None = None,
         chat_end: int | None = None,
         source_segments: list[list[int]] | None = None,
+        expected_revision: int | None = None,
     ) -> int:
         with connect(self.db_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if document_id is not None and chat_message_id is not None:
+                raise ValueError("A fact cannot belong to both a document and a chat.")
+            if document_id is not None:
+                document = connection.execute(
+                    "SELECT content, revision, is_workspace FROM documents WHERE id = ?", (document_id,)
+                ).fetchone()
+                if document is None:
+                    raise KeyError(document_id)
+                _validate_document_revision(document, expected_revision)
+                content = str(document["content"])
+                start, end = document_start, document_end
+            elif chat_message_id is not None:
+                message = connection.execute(
+                    "SELECT content FROM chat_messages WHERE id = ?", (chat_message_id,)
+                ).fetchone()
+                if message is None:
+                    raise KeyError(chat_message_id)
+                content = str(message["content"])
+                start, end = chat_start, chat_end
+            else:
+                content = None
+            if content is not None:
+                start, end = _source_offset(start), _source_offset(end)
+                source_segments = _validated_source_segments(source_segments, content, highlight)
+                if source_segments:
+                    if (start, end) != (source_segments[0][0], source_segments[-1][1]):
+                        raise ValueError("Fact bounds must match its source segments.")
+                else:
+                    _validate_source_quote(content, start, end, highlight)
+            elif source_segments is not None:
+                raise ValueError("Source segments require a document or chat source.")
             cursor = connection.execute(
                 """
                 INSERT INTO citations
@@ -2451,8 +2560,14 @@ class CaptureApplication:
             raise ValueError("A message may contain at most 12 document references.")
         workspace = self.store.chat_workspace(chat_id)
         for reference in references:
-            if not isinstance(reference, dict) or int(reference.get("document_id", -1)) != int(workspace["id"]):
+            if (
+                not isinstance(reference, dict)
+                or type(reference.get("document_id")) is not int
+                or reference["document_id"] != workspace["id"]
+            ):
                 raise ValueError("Chat references must point into this chat's working document.")
+            if reference.get("document_revision") != workspace["revision"]:
+                raise ValueError("The referenced working document changed. Refresh the source.")
         plugin_id, conversation_id = self.store.chat_provider_state(chat_id)
         plugin = self.agent_plugins.get(plugin_id)
         history = tuple(
@@ -2565,7 +2680,7 @@ USER MESSAGE:
                     try:
                         outcome = self.store.apply_document_commands(
                             int(workspace["id"]),
-                            int(command_payload.get("revision", -1)),
+                            command_payload.get("revision", -1),
                             command_payload.get("commands", []),
                         )
                         edit_status = (
@@ -2620,33 +2735,35 @@ USER MESSAGE:
 
     def _document_selection(
         self, payload: dict, highlight: str
-    ) -> tuple[int | None, int | None, int | None, list[list[int]] | None]:
+    ) -> tuple[int | None, int | None, int | None, list[list[int]] | None, int | None]:
         raw_document_id = payload.get("document_id")
         if raw_document_id is None:
-            return None, None, None, None
-        try:
-            document_id = int(raw_document_id)
-        except (TypeError, ValueError) as error:
-            raise ValueError("Invalid document ID.") from error
+            return None, None, None, None, None
+        if type(raw_document_id) is not int or raw_document_id < 1:
+            raise ValueError("Invalid document ID.")
+        document_id = raw_document_id
         document = self.store.get_document(document_id)
+        document_revision = _validate_document_revision(document, payload.get("document_revision"))
         content = str(document["content"])
         segments = self._source_segments(payload.get("source_segments"), content, highlight)
         if segments:
-            return document_id, segments[0][0], segments[-1][1], segments
+            return document_id, segments[0][0], segments[-1][1], segments, document_revision
         if "document_start" not in payload or "document_end" not in payload:
+            if document["is_workspace"]:
+                raise ValueError("Working document selections need explicit source offsets or segments.")
             start = content.find(highlight)
             end = start + len(highlight) if start >= 0 else -1
         else:
             try:
-                start = int(payload["document_start"])
-                end = int(payload["document_end"])
+                start = _source_offset(payload["document_start"])
+                end = _source_offset(payload["document_end"])
             except (TypeError, ValueError) as error:
                 raise ValueError("Document selections need numeric start and end offsets.") from error
         if document_id < 1 or start < 0 or end <= start or end > len(content):
             raise ValueError("Invalid document selection range.")
         if content[start:end] != highlight:
             raise ValueError("The selected text no longer matches the stored document.")
-        return document_id, start, end, None
+        return document_id, start, end, None, document_revision
 
     def _chat_selection(
         self, payload: dict, highlight: str
@@ -2668,8 +2785,8 @@ USER MESSAGE:
         if segments:
             return message_id, segments[0][0], segments[-1][1], segments
         try:
-            start = int(payload["chat_start"])
-            end = int(payload["chat_end"])
+            start = _source_offset(payload["chat_start"])
+            end = _source_offset(payload["chat_end"])
         except (KeyError, TypeError, ValueError) as error:
             raise ValueError("Chat selections need numeric start and end offsets.") from error
         if start < 0 or end <= start or end > len(content):
@@ -2682,27 +2799,7 @@ USER MESSAGE:
     def _source_segments(
         raw_segments: object, content: str, highlight: str
     ) -> list[list[int]] | None:
-        if raw_segments is None:
-            return None
-        if not isinstance(raw_segments, list) or not raw_segments or len(raw_segments) > 256:
-            raise ValueError("Invalid source segments.")
-        segments: list[list[int]] = []
-        previous_end = -1
-        for raw in raw_segments:
-            if not isinstance(raw, list) or len(raw) != 2:
-                raise ValueError("Invalid source segment.")
-            try:
-                start, end = int(raw[0]), int(raw[1])
-            except (TypeError, ValueError) as error:
-                raise ValueError("Source segments need numeric offsets.") from error
-            if start < 0 or end <= start or end > len(content) or start < previous_end:
-                raise ValueError("Invalid source segment range.")
-            segments.append([start, end])
-            previous_end = end
-        selected = "\n\n".join(content[start:end].strip() for start, end in segments).strip()
-        if selected != highlight:
-            raise ValueError("The selected text no longer matches its source segments.")
-        return segments
+        return _validated_source_segments(raw_segments, content, highlight)
 
     def save_unintegrated(self, payload: dict) -> dict:
         highlight = str(payload.get("highlight", "")).strip()
@@ -2735,7 +2832,7 @@ USER MESSAGE:
             raise ValueError("Select some text first.")
         if len(highlight) > MAX_TEXT_LENGTH or len(context) > MAX_TEXT_LENGTH:
             raise ValueError(f"Text must be shorter than {MAX_TEXT_LENGTH:,} characters.")
-        document_id, document_start, document_end, document_segments = self._document_selection(
+        document_id, document_start, document_end, document_segments, document_revision = self._document_selection(
             payload, highlight
         )
         chat_message_id, chat_start, chat_end, chat_segments = self._chat_selection(payload, highlight)
@@ -2764,6 +2861,7 @@ USER MESSAGE:
                 chat_start=chat_start,
                 chat_end=chat_end,
                 source_segments=document_segments or chat_segments,
+                expected_revision=document_revision,
             )
             caption_targets = self.store.caption_targets(analysis.label)
             caption_model = "t5gemma" if self.models.t5_enabled else "qwen"
@@ -3419,8 +3517,8 @@ def make_handler(
                     payload = json.loads(self.rfile.read(length))
                     if not isinstance(payload, dict):
                         raise ValueError("Request body must be a JSON object.")
-                    start = int(payload.get("message_start"))
-                    end = int(payload.get("message_end"))
+                    start = _source_offset(payload.get("message_start"))
+                    end = _source_offset(payload.get("message_end"))
                     note = str(payload.get("note", "")).strip()
                     if not note or len(note) > 20_000:
                         raise ValueError("Annotation must contain between 1 and 20,000 characters.")
@@ -3475,14 +3573,16 @@ def make_handler(
                     payload = json.loads(self.rfile.read(length))
                     if not isinstance(payload, dict):
                         raise ValueError("Request body must be a JSON object.")
-                    start = int(payload.get("document_start"))
-                    end = int(payload.get("document_end"))
+                    start = _source_offset(payload.get("document_start"))
+                    end = _source_offset(payload.get("document_end"))
                     note = str(payload.get("note", "")).strip()
                     if not note or len(note) > 20_000:
                         raise ValueError("Annotation must contain between 1 and 20,000 characters.")
                     self.send_json(
                         application.store.add_document_annotation(
-                            document_id, start, end, note
+                            document_id, start, end, note,
+                            expected_revision=payload.get("document_revision"),
+                            quote=payload.get("quote"),
                         ),
                         HTTPStatus.CREATED,
                     )

@@ -7,6 +7,7 @@ import os
 import re
 import threading
 import time
+import unicodedata
 from pathlib import Path
 from dataclasses import dataclass
 from typing import Callable
@@ -152,14 +153,58 @@ def caption_prompt(text: str) -> str:
 def normalize_label(value: str) -> str:
     """Turn occasional conversational output into a stable graph label."""
     first_line = next((line.strip() for line in value.splitlines() if line.strip()), "")
+    first_line = unicodedata.normalize("NFC", first_line)
     first_line = re.sub(
         r"^(?:the\s+)?(?:answer|concept|label)\s+is\s*:?\s*",
         "",
         first_line,
         flags=re.IGNORECASE,
     )
-    words = re.findall(r"[A-Za-z0-9]+(?:[-'][A-Za-z0-9]+)*", first_line)
-    return " ".join(words).lower() or "untitled"
+    words: list[str] = []
+    word: list[str] = []
+    for index, character in enumerate(first_line):
+        category = unicodedata.category(character)
+        next_is_letter_or_number = (
+            index + 1 < len(first_line)
+            and unicodedata.category(first_line[index + 1])[0] in {"L", "N"}
+        )
+        if category[0] in {"L", "N"}:
+            word.append(character)
+        elif category[0] == "M" and word:
+            # Keep vowel signs and other combining marks with their script.
+            word.append(character)
+        elif (
+            character in {"\u200c", "\u200d"}
+            and word
+            and unicodedata.category(word[-1])[0] in {"L", "M"}
+            and index + 1 < len(first_line)
+            and unicodedata.category(first_line[index + 1])[0] in {"L", "M"}
+        ):
+            # Word-internal joiners affect Persian and Indic script shaping.
+            word.append(character)
+        elif character in {"+", "#"} and word:
+            # Technical names such as C++, C# and C++20 are distinct concepts.
+            word.append(character)
+        elif (
+            category == "Pd" or character in {"'", "’", ".", "/"}
+        ) and word and next_is_letter_or_number:
+            word.append(character)
+        elif (
+            character == "."
+            and not word
+            and next_is_letter_or_number
+            and (index == 0 or first_line[index - 1] != ".")
+        ):
+            word.append(character)
+        else:
+            if word:
+                words.append("".join(word))
+                word = []
+    if word:
+        words.append("".join(word))
+    # Lowercasing can introduce combining characters; keep the result canonical.
+    # Compatibility forms remain distinct: do not use NFKC or casefold here.
+    return unicodedata.normalize("NFC", " ".join(words).lower()) or "untitled"
 
 
 @dataclass

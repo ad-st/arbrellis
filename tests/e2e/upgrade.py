@@ -22,6 +22,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE_MANAGEMENT = (ROOT / "scripts" / "source-management.mjs").as_uri()
+sys.path.insert(0, str(ROOT / "src" / "server"))
+
+from workspace_persistence import CURRENT_SCHEMA_VERSION, PORTABLE_FORMAT_VERSION  # noqa: E402
 
 
 LEGACY_SCHEMA = """
@@ -179,7 +182,7 @@ def switch_managed_version(managed_root: Path, version_directory: Path) -> None:
 def assert_upgraded(database: Path, backup: Path, archive: bytes) -> None:
     with sqlite3.connect(database) as connection:
         connection.row_factory = sqlite3.Row
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
         document = connection.execute("SELECT * FROM documents WHERE name = 'serving.md'").fetchone()
         assert document and document["content"].startswith("PagedAttention") and document["uid"]
         fact = connection.execute("SELECT * FROM citations WHERE label = 'paged attention'").fetchone()
@@ -187,14 +190,22 @@ def assert_upgraded(database: Path, backup: Path, archive: bytes) -> None:
         assert connection.execute("SELECT note FROM document_annotations").fetchone()[0] == "Important serving idea"
         assert connection.execute("SELECT note FROM chat_annotations").fetchone()[0] == "Connect this to quantization"
         assert connection.execute("SELECT title FROM chat_threads").fetchone()[0] == "Serving research"
+        reference = connection.execute("SELECT * FROM chat_message_references").fetchone()
+        assert reference["state"] == "unverified"
+        assert reference["source_uid"] is None
+        assert reference["source_revision"] is None
+        assert reference["source_fingerprint"] is None
         position = connection.execute("SELECT x, y FROM graph_positions").fetchone()
         assert tuple(position) == (0.25, -0.5)
     with sqlite3.connect(backup) as connection:
         assert connection.execute("PRAGMA user_version").fetchone()[0] == 0
         assert connection.execute("SELECT count(*) FROM citations").fetchone()[0] == 1
         assert "uid" not in {row[1] for row in connection.execute("PRAGMA table_info(citations)")}
+        assert "state" not in {row[1] for row in connection.execute("PRAGMA table_info(chat_message_references)")}
     with zipfile.ZipFile(BytesIO(archive)) as exported:
         manifest = json.loads(exported.read("manifest.json"))
+        assert manifest["schema_version"] == CURRENT_SCHEMA_VERSION
+        assert manifest["format_version"] == PORTABLE_FORMAT_VERSION
         assert manifest["counts"]["documents"] == 1
         assert manifest["counts"]["facts"] == 1
         assert manifest["counts"]["annotations"] == 2

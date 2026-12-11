@@ -537,10 +537,13 @@ def initialize_database(db_path: Path) -> Path | None:
 
 def _migrate_legacy_documents(connection: sqlite3.Connection) -> None:
     """Recover the document material retained by the original selection-only UI."""
+    # Message-backed facts already have a source, even when their display name
+    # matches an ownerless legacy excerpt that still needs document recovery.
     sources = connection.execute(
         """
         SELECT DISTINCT source FROM citations
-        WHERE document_id IS NULL AND source != 'simple fact'
+        WHERE document_id IS NULL AND chat_message_id IS NULL
+          AND source != 'simple fact'
         ORDER BY source
         """
     ).fetchall()
@@ -549,7 +552,8 @@ def _migrate_legacy_documents(connection: sqlite3.Connection) -> None:
         rows = connection.execute(
             """
             SELECT id, highlight, context FROM citations
-            WHERE source = ? AND document_id IS NULL ORDER BY id
+            WHERE source = ? AND document_id IS NULL AND chat_message_id IS NULL
+            ORDER BY id
             """,
             (source,),
         ).fetchall()

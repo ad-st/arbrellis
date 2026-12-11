@@ -2598,7 +2598,7 @@ class CaptureApplication:
 Use the document and references to answer them. When changing the document, return an all-or-nothing
 command block at the END of your short chat reply using exactly this format:
 <document_commands>{{"revision":{workspace['revision']},"commands":[{{"op":"insert","at":0,"text":"..."}},{{"op":"replace","start":0,"end":1,"text":"..."}},{{"op":"delete","start":0,"end":1}}]}}</document_commands>
-Use character offsets from the exact document below. In chat-only mode, omit the block.
+Use Unicode code-point offsets (Python str indices) from the exact document below, with exclusive end offsets. Do not count UTF-16 code units, UTF-8 bytes or grapheme clusters. In chat-only mode, omit the block.
 Never edit through a protected range. A rejected command will be reported in chat.
 
 DOCUMENT id={workspace['id']} revision={workspace['revision']} name={workspace['name']}

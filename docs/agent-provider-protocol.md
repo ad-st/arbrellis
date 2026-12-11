@@ -58,6 +58,21 @@ The prompt may ask the agent to return an XML-wrapped JSON document-command bloc
 must return it verbatim in its answer. Arbrellis—not the provider—validates protected ranges,
 revisions, and document edits.
 
+### Source offset unit
+
+All source ranges and document commands use zero-based Unicode **code-point** offsets, as in
+Python `str` indexing. Ranges are half-open: `start` is included and `end` is excluded. This applies
+to document and chat selections, every `source_segments` pair, annotations, references, protected
+ranges, and command `at`/`start`/`end` fields. For example, in `😀 Alpha`, `Alpha` occupies `[2:7]`;
+the emoji counts as one code point. A flag or joined emoji can contain several code points even
+when it appears as one grapheme. Offsets never count UTF-16 code units or UTF-8 bytes.
+
+This documents the existing version 1 Python/storage contract; it does not change the command
+format or normalize source text. Browser clients explicitly convert at DOM/JavaScript UTF-16
+boundaries and reject boundaries inside a surrogate pair. Existing stored ranges and archive
+anchors remain in their original code-point representation; no blanket historical offset repair
+is performed.
+
 ## Events
 
 Streaming text:

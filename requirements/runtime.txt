@@ -1,3 +1,3 @@
 --extra-index-url https://download.pytorch.org/whl/cpu
 -r common.txt
-torch==2.15.0+cpu
+torch==2.16.0+cpu

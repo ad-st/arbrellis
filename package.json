@@ -24,7 +24,7 @@
     "dist:win": "npm --workspace apps/desktop run dist:win"
   },
   "dependencies": {
-    "katex": "0.19.1"
+    "katex": "0.19.4"
   },
   "devDependencies": {
     "@playwright/test": "1.65.1"
